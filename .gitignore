@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.exe
+*.pdb
+*.bak*
+*.log
+node_modules/
+.venv/
+config.json
+index_music.json
+index_photos.json
+covers/
+thumbs/
+panel/a40_panel_font.h

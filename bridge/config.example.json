@@ -1,0 +1,11 @@
+{
+  "port": 8765,
+  "music_dirs": ["D:/Music"],
+  "photo_dirs": ["D:/Photos"],
+  "min_duration": 20.0,
+  "min_size": 204800,
+  "ffmpeg": "",
+  "device_register": true,
+  "subnet_prefix": "192.168.1.",
+  "device_scan_range": [100, 200]
+}
