@@ -36,6 +36,7 @@ Sony Walkman NW-A45（MT8590，官方固件 V1.10 + CFW 底座）的改造工程
 | `device/a40_wifi.sh` | WiFi 上线与守护（修过 insmod 路径；`ensure_wpa_conf` 只写骨架，凭据由设备端单独配置，不入库） |
 | `device/wifi_boot_cfw.sh` | 开机自启 WiFi + 网络 watchdog（`H:/CFW/custom_boot.sh` 调用） |
 | `device/start_web.sh` | 启动 busybox httpd 8080 |
+| `device/a40_keyd_guard.sh` | keyd 输入守护：保证 `a40_keyd` 同时持有 `event0`（电源键）与 `event4`（icx_key 侧键）；冷启动 keyd 抢跑只拿到 event0 会导致 HOLD+PREV+NEXT 打不开面板，本守护每 20s 巡检并重启 keyd |
 | `panel/a40_panel.c` | 机内面板（480x800，异步渲染 + 自检通道）：音乐列表/点歌/暂停/切歌/音量、相册（7772 张，旋转/放大/缩小/幻灯片）、电源键熄亮屏、退出二次确认、单实例守卫 |
 | `panel/qsg_guard.c/.h` | QSG（高通车载图形）系统调用保护层 |
 | `panel/deploy/on_key_action.sh` | 侧键动作：关闭旧面板（SIGTERM + 最多等 4s 完整清理）再拉起新面板 |
@@ -48,6 +49,8 @@ Sony Walkman NW-A45（MT8590，官方固件 V1.10 + CFW 底座）的改造工程
 | `tools/remote_deploy.py` | 批量部署辅助 |
 | `tools/a45_offload.py` | 把设备 `/contents/MUSIC` 按清单（size+md5）迁出到本地并校验，可选 `--delete`，支持断点续传 |
 | `tools/SKILL.md` | 给 agent 用的操作技能说明（发现/刷写/排障） |
+| `tools/a45_music.py` | 传音乐/放音乐 CLI：搜歌点播（电脑桥串流）、暂停/继续/拖动/音量、`verify` 以 ALSA RUNNING+hw_ptr 为准、`upload` 拷歌进 `/contents/MUSIC` |
+| `tools/SKILL_music_transfer.md` | 「传音乐」技能说明（给其他会话用） |
 | `docs/项目交接报告.md` | 工程交接记录（架构、踩坑、验收证据） |
 
 ## 编译

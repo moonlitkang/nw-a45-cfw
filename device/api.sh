@@ -304,12 +304,14 @@ fw_target_paths() {
         on_key)    echo "/system/etc/.a40_feat/on_key_action.sh" ;;
         wifi)      echo "/system/etc/cfw_wifi/a40_wifi.sh" ;;
         wifi_boot) echo "/system/etc/cfw_wifi/wifi_boot_cfw.sh" ;;
+        mix)       echo "/system/etc/cfw_web/bin/a40_mix" ;;
+        guard)     echo "/system/etc/cfw_web/a40_keyd_guard.sh" ;;
         *) return 1 ;;
     esac
 }
 fw_target_kind() {
     case "$1" in
-        panel|keyd) echo "bin 755" ;;
+        panel|keyd|mix) echo "bin 755" ;;
         index)      echo "text 644" ;;
         *)          echo "script 755" ;;
     esac
@@ -2027,7 +2029,7 @@ EOF
         json_header
         printf '{"ok":true,"svc":"a40_fw","ver":1,"targets":['
         _first=1
-        for _t in panel keyd api lan tools photos start_web index on_key wifi wifi_boot; do
+        for _t in panel keyd api lan tools photos start_web index on_key wifi wifi_boot mix guard; do
             _ps=`fw_target_paths "$_t"` || continue
             _p=""
             for _x in $_ps; do _p="$_x"; break; done

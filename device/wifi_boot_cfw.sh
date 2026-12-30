@@ -11,6 +11,15 @@ export LD_LIBRARY_PATH=/system/lib:/system/vendor/sony/lib
 
 say() { echo "$(cat /proc/uptime 2>/dev/null | awk '{print $1}') $1" >> "$LOG"; }
 
+# keyd input guard (2026-12-31): at cold boot keyd (buildinfo.sh ~22s) can start before icx_key
+# registers /dev/input/event4 -> it only holds event0 (power key) and the side-key combo
+# (HOLD + PREV + NEXT) never opens the panel. Guard keeps keyd attached to event0+event4.
+GUARD=/system/etc/cfw_web/a40_keyd_guard.sh
+if [ -x "$GUARD" ] && [ ! -e /data/a40_feat/DISABLE_KEYD ]; then
+    $BB setsid /bin/sh "$GUARD" </dev/null >/dev/null 2>&1 &
+    say "keyd guard started"
+fi
+
 if [ -e /data/a40_wifi/DISABLE_WIFI ]; then
     say "WiFi boot skipped: DISABLE_WIFI flag exists"
     exit 0

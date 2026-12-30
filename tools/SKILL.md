@@ -80,6 +80,24 @@ python scripts/a45_offload.py --inv inv.txt --dest "..." --delete
 - 备份在 `--dest` 下的 `MUSIC/<原相对路径>`，状态写 `--dest/.offload_state.jsonl`（重跑自动跳过已校验文件），报告 `offload_report.json`，日志 `offload.log`。
 - 只支持 HTTP 串流 `fs_download`（WiFi ~2.2MB/s，12.9GB ≈ 100 分钟），脚本自动 `keepawake_set&on=1`（每 10 分钟续）、掉线重扫 IP、失败重试。传输期间**不要**同时对 `/tmp/rx.out` 做 `remote_exec.py run/inject rm`（会打架）；要注入只写别的文件名。
 
+## 面板全流程自测与当前基线（2026-12-30）
+
+`G:/a45-cfw-repo/panel/panel_selftest.py`（工作区副本 `C:/Users/kang/WorkBuddy AI/2026-12-28-00-06-12/panel_selftest.py`）：走设备 httpd（`cmd=panel_toggle` 开面板、`cmd=lan_cache` 注入 `/tmp/a40_panel/cmd` 模拟触摸/电源键）跑 33 项全流程，**不依赖 USB/ADB**。
+
+```bash
+# 不插线（默认）：WiFi 通道注入，重开面板走 cmd=panel_toggle
+python G:/a45-cfw-repo/panel/panel_selftest.py
+# 插线（ADB 通道）：A45_ADB 指定 adb.exe，SELFTEST_ADB=1 强制全走 adb
+set A45_ADB=G:/a45-build/platform-tools/adb.exe && set SELFTEST_ADB=1 && python G:/a45-cfw-repo/panel/panel_selftest.py
+```
+
+- 覆盖：相册全量加载（7772 张）→ 下一张/旋转/放大/缩小/上一张 → 幻灯片开/关+4s 自动翻页 → 退出二次确认 → 音乐页列表 → 点歌/暂停/继续/下一曲/上一曲/音量± → 电源键熄/亮屏 → `open_menu` 关闭（走完整清理）→ `panel_toggle` 重开。点按反馈看面板日志 `ui feedback Nms`（实测 max 126ms / avg ~30ms，要求 <500ms）。
+- **传输键有 400ms 防连点锁**（`last_action`），自测里传输键之间 sleep 0.55s；`do_next/do_prev/do_toggle_play` 开头会 `read_lan_state(st)` 取盘上最新状态（修复「刚点歌 1s 内点暂停误发 lan_play」「连点下一曲不动」）。
+- **当前设备基线（2026-12-30）**：`a40_panel` **7,775,656B md5 `ce43c4ab414b8e81fa33f22c98be4b6b`**（+状态新鲜度、`main: enter`、单实例守卫等待旧实例退出、`slide on/off`、`exit armed/confirmed` 日志）；`on_key_action.sh` **7093B md5 `5abfbeb6183b1c2d0c7a191ebfcc3283`**（`open_menu` 关闭旧面板改 SIGTERM 轮询最多 4s，等完整清理再拉起，实测 `waited=1000ms`）。
+- **重要坑：经 `adb shell` 启动的后台进程会随 adb 会话退出被连带杀掉**（`setsid`、子 shell、`setsid sh -c` 实测全 DEAD；会话里垫 `sleep 0.6` 才活）。所以自测/远程重开面板一律走设备自身 httpd 的 `cmd=panel_toggle`（与网页控制台同一条路）；`open_menu` 经 adb 注入时在命令后拼 `; sleep 0.6` 让面板 fork 出来。
+- Windows 下 `adb shell "<cmd>"` 若报 `C:/Program: not found`（MSYS 路径转换），命令前加 `true; ` 规避。
+- 当前面板源码/构建/自测/仓库：`G:/a45-cfw-repo`（GitHub private `moonlitkang/nw-a45-cfw`），本地工作副本仍在 `G:/a45-flash/panel`、`G:/a45-flash/lan_bridge`。
+
 ## 设备要点速查（排障必读）
 
 - **设备路径**：面板 `/system/etc/.a40_feat/bin/a40_panel`；keyd 同目录 `a40_keyd`；按键动作脚本 `/system/etc/.a40_feat/on_key_action.sh`；Web 脚本 `/system/etc/cfw_web/`（`api.sh` 同时在 `www/cgi-bin/api.sh`，两处必须同步）；WiFi 脚本 `/system/etc/cfw_wifi/a40_wifi.sh`、`wifi_boot_cfw.sh`。

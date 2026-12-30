@@ -44,6 +44,8 @@ LOCAL_FILES = {
     "on_key": r"G:/a45-flash/panel/deploy/on_key_action.sh",
     "wifi": r"G:/a45-flash/wifi_cfw_backup/a40_wifi_fixed.sh",
     "wifi_boot": r"G:/a45-flash/wifi_cfw_backup/wifi_boot_cfw_fixed.sh",
+    "mix": r"G:/a45-flash/mixbuild/a40_mix",
+    "guard": r"G:/a45-flash/web_backup_20261229/new/a40_keyd_guard.sh",
 }
 
 
