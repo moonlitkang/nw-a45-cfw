@@ -24,6 +24,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
@@ -35,7 +36,11 @@ try:
 except Exception:  # pragma: no cover
     Image = None
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
+PCM_MAX_CONCURRENT = 3          # cap concurrent ffmpeg decode streams
+PCM_CHUNK = 65536               # read size from ffmpeg stdout
+PCM_LOWLAT = ["-probesize", "32768", "-analyzeduration", "0"]   # NOTE: -fflags nobuffer truncates mp3/flac output, do not add it
+PCM_SEM = threading.BoundedSemaphore(PCM_MAX_CONCURRENT)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 INDEX_PATH = os.path.join(BASE_DIR, "index_music.json")
@@ -206,6 +211,8 @@ class Library:
         self.music_cache = {}
         self.photo_cache = {}
         self.frame_cache = OrderedDict()   # id -> 480x800 BGRX raw frame for the Walkman panel
+        self.cover_cache = OrderedDict()   # (id,size) -> raw RGBA cover for the panel
+        self.thumb_locks = {}
         self._load_cache()
         if self.ffmpeg:
             log("ffmpeg: %s" % self.ffmpeg)
@@ -375,7 +382,7 @@ class Library:
                         if st.st_size < 8 * 1024:
                             continue
                         total += 1
-                        if total > 8000:
+                        if total > int(self.cfg.get("max_photos", 20000)):
                             break
                         old = self.photo_cache.get(path)
                         if (not force) and old and old.get("mtime") == st.st_mtime and old.get("size") == st.st_size:
@@ -386,7 +393,7 @@ class Library:
                                 "mtime": st.st_mtime, "size": st.st_size, "ext": ext.lstrip(".")}
                         new_cache[path] = meta
                         photos[meta["id"]] = dict(meta, path=path)
-                    if total > 8000:
+                    if total > int(self.cfg.get("max_photos", 20000)):
                         break
             with self.lock:
                 self.photo_cache = new_cache
@@ -595,6 +602,12 @@ class Library:
 
     def cover_raw(self, song, size=110):
         """Square cover art as raw RGBA bytes (size*size*4) for the Walkman panel."""
+        key = (song.get("id"), int(size))
+        with self.lock:
+            hit = self.cover_cache.get(key)
+            if hit is not None:
+                self.cover_cache.move_to_end(key)
+                return hit
         data = self.cover_bytes(song)
         if not data or Image is None:
             return b""
@@ -604,10 +617,15 @@ class Library:
             if im.mode != "RGB":
                 im = im.convert("RGB")
             im = ImageOps.fit(im, (size, size), Image.LANCZOS)
-            return im.convert("RGBA").tobytes()
+            raw = im.convert("RGBA").tobytes()
         except Exception as e:
             log("cover_raw failed %s: %r" % (song.get("title"), e))
             return b""
+        with self.lock:
+            self.cover_cache[key] = raw
+            while len(self.cover_cache) > 64:
+                self.cover_cache.popitem(last=False)
+        return raw
 
     @staticmethod
     def _placeholder(text):
@@ -633,27 +651,45 @@ class Library:
         tp = os.path.join(THUMB_DIR, pid + ".jpg")
         if os.path.isfile(tp):
             try:
-                return open(tp, "rb").read()
+                with open(tp, "rb") as f:
+                    return f.read()
             except Exception:
                 pass
         if Image is None:
             return b""
-        try:
-            im = Image.open(photo["path"])
-            im = ImageOps.exif_transpose(im)
-            im.thumbnail((520, 520))
-            if im.mode != "RGB":
-                im = im.convert("RGB")
-            buf = io.BytesIO()
-            im.save(buf, "JPEG", quality=80)
-            data = buf.getvalue()
-            os.makedirs(THUMB_DIR, exist_ok=True)
-            with open(tp, "wb") as f:
-                f.write(data)
-            return data
-        except Exception as e:
-            log("thumb failed %s: %r" % (photo["name"], e))
-            return b""
+        with self.lock:
+            lk = self.thumb_locks.get(pid)
+            if lk is None:
+                lk = self.thumb_locks[pid] = threading.Lock()
+        with lk:
+            if os.path.isfile(tp):
+                try:
+                    with open(tp, "rb") as f:
+                        return f.read()
+                except Exception:
+                    pass
+            try:
+                im = Image.open(photo["path"])
+                try:
+                    im.draft("RGB", (1040, 1040))  # fast JPEG DCT downscale
+                except Exception:
+                    pass
+                im = ImageOps.exif_transpose(im)
+                im.thumbnail((520, 520))
+                if im.mode != "RGB":
+                    im = im.convert("RGB")
+                buf = io.BytesIO()
+                im.save(buf, "JPEG", quality=80)
+                data = buf.getvalue()
+                os.makedirs(THUMB_DIR, exist_ok=True)
+                tmp = tp + ".tmp%d" % threading.get_ident()
+                with open(tmp, "wb") as f:
+                    f.write(data)
+                os.replace(tmp, tp)
+                return data
+            except Exception as e:
+                log("thumb failed %s: %r" % (photo["name"], e))
+                return b""
 
 
     # ---- on-device panel frame: 480x800, 4 bytes per pixel in B,G,R,X order (LE uint32 = 0x00RRGGBB) ----
@@ -724,6 +760,7 @@ LIB = None
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "A45Bridge/" + VERSION
+    timeout = 60  # drop stalled clients (half-open device WiFi) instead of leaking threads/ffmpeg
 
     def log_message(self, fmt, *args):
         pass
@@ -742,6 +779,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self._cors()
         self.end_headers()
+        if self.command == "HEAD":
+            return
         try:
             self.wfile.write(body)
         except Exception:
@@ -754,6 +793,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", cache)
         self._cors()
         self.end_headers()
+        if self.command == "HEAD":
+            return
         try:
             self.wfile.write(data)
         except Exception:
@@ -927,22 +968,36 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
+    def _pcm_wav_fast(self, s, start):
+        """If the song is a plain PCM WAV already at 16-bit/2ch/44100, return its path; else None."""
+        if (s.get("ext") or "").lower() != "wav":
+            return None
+        try:
+            with wave.open(s["path"], "rb") as w:
+                if w.getnchannels() == 2 and w.getsampwidth() == 2 and w.getframerate() == 44100 \
+                        and w.getcomptype() == "NONE":
+                    return w.getnframes()
+        except Exception:
+            pass
+        return None
+
     def stream_pcm(self, sid, start_s):
         s = LIB.get_song(sid)
         if not s:
             return self.send_bytes(b"not found", "text/plain", code=404)
-        if not LIB.ffmpeg:
-            return self.send_bytes(b"ffmpeg not available", "text/plain", code=503)
         try:
             start = max(0.0, float(start_s or "0"))
         except Exception:
             start = 0.0
         if s.get("dur") and start >= s["dur"] - 0.2:
             return self.send_bytes(b"", "application/octet-stream")
-        cmd = [LIB.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"]
-        if start > 0:
-            cmd += ["-ss", ("%.3f" % start)]
-        cmd += ["-i", s["path"], "-vn", "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "2", "-ar", "44100", "-"]
+        nframes = self._pcm_wav_fast(s, start)
+        if nframes is None and not LIB.ffmpeg:
+            return self.send_bytes(b"ffmpeg not available", "text/plain", code=503)
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
         self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Cache-Control", "no-store")
@@ -952,24 +1007,49 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         proc = None
         try:
-            si = None
-            if os.name == "nt":
-                si = subprocess.STARTUPINFO()
-                si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
-                                    startupinfo=si)
+            if nframes is not None:
+                # WAV pass-through: no ffmpeg at all -> first sample in a few ms
+                # (use wave module so extra chunks like LIST/INFO in the header are handled)
+                with wave.open(s["path"], "rb") as w:
+                    w.setpos(min(int(start * 44100), max(0, nframes - 1)))
+                    while True:
+                        chunk = w.readframes(16384)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                return
+            cmd = [LIB.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin"] + PCM_LOWLAT
+            if start > 0:
+                cmd += ["-ss", ("%.3f" % start)]
+            cmd += ["-i", s["path"], "-vn", "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "2", "-ar", "44100", "-"]
+            PCM_SEM.acquire()
+            try:
+                si = None
+                if os.name == "nt":
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                                        startupinfo=si)
+            except Exception:
+                PCM_SEM.release()
+                raise
             log("pcm start id=%s start=%.1f %s" % (sid, start, s["title"][:40]))
             while True:
-                chunk = proc.stdout.read(8192)
+                chunk = proc.stdout.read(PCM_CHUNK)
                 if not chunk:
                     break
                 self.wfile.write(chunk)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout):
             pass
         except Exception as e:
             log("pcm stream error: %r" % (e,))
         finally:
             if proc is not None:
+                try:
+                    if proc.stdout is not None:
+                        proc.stdout.close()
+                except Exception:
+                    pass
                 try:
                     proc.terminate()
                 except Exception:
@@ -981,6 +1061,10 @@ class Handler(BaseHTTPRequestHandler):
                         proc.kill()
                     except Exception:
                         pass
+                try:
+                    PCM_SEM.release()
+                except Exception:
+                    pass
 
 
 def local_ip_for(prefix):
@@ -1108,8 +1192,12 @@ def main():
         threading.Thread(target=register_loop, args=(ip, port, cfg), daemon=True).start()
     if cfg.get("enable_beacon", False):
         threading.Thread(target=beacon_loop, args=(ip, port, cfg), daemon=True).start()
-    httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
-    httpd.daemon_threads = True
+    class _Server(ThreadingHTTPServer):
+        request_queue_size = 128
+        daemon_threads = True
+        allow_reuse_address = True
+
+    httpd = _Server(("0.0.0.0", port), Handler)
     log("listening")
     try:
         httpd.serve_forever()
