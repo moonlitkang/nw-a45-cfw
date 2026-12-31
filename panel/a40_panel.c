@@ -1218,28 +1218,47 @@ static void photo_pan_reset(PanelUI *ui)
     if (ui->pan_y < 0) ui->pan_y = 0;
 }
 
+/* 读 RGB565 帧文件（2B/px）并逐行展开为帧缓冲像素 0x00RRGGBB；成功返回 1 */
+static int photo_read_565(const char *path, int fw, int fh)
+{
+    FILE *fp = fopen(path, "rb");
+    size_t rowbytes = (size_t)fw * 2, n;
+    unsigned char *row = (unsigned char *)malloc(rowbytes);
+    int y, x, ok = 1;
+    if (!fp) return 0;
+    if (!row) { fclose(fp); return 0; }
+    for (y = 0; y < fh && ok; y++) {
+        uint32_t *dst = g_frame_buf + (size_t)y * fw;
+        n = fread(row, 1, rowbytes, fp);
+        if (n != rowbytes) { ok = 0; break; }
+        for (x = 0; x < fw; x++) {
+            unsigned v = (unsigned)row[2 * x] | ((unsigned)row[2 * x + 1] << 8);
+            unsigned r8 = ((v >> 11) & 31), g6 = ((v >> 5) & 63), b5 = (v & 31);
+            r8 = (r8 << 3) | (r8 >> 2);
+            g6 = (g6 << 2) | (g6 >> 4);
+            b5 = (b5 << 3) | (b5 >> 2);
+            dst[x] = (r8 << 16) | (g6 << 8) | b5;
+        }
+    }
+    free(row);
+    fclose(fp);
+    return ok;
+}
+
 static int load_photo_frame(PanelUI *ui, int idx)
 {
     char path[320], url[360];
     FILE *fp;
     int fw, fh;
-    size_t want;
     if (idx < 0 || idx >= g_photo_count) return -1;
     photo_frame_dims(ui, &fw, &fh);
-    want = (size_t)fw * fh * 4;
     snprintf(path, sizeof(path), "%s/frame.raw", g_tmp_dir);
     if (g_srv[0]) {
-        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=100&w=%d&h=%d",
+        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=100&w=%d&h=%d&fmt=565",
                  srv_scheme(), g_srv, g_photo_ids[idx], (ui->photo_rot & 3) * 90, fw, fh);
         download_to_file(url, path, 12);
     }
-    fp = fopen(path, "rb");
-    if (!fp) return -1;
-    {
-        size_t n = fread(g_frame_buf, 1, want, fp);
-        fclose(fp);
-        if (n != want) return -1;
-    }
+    if (!photo_read_565(path, fw, fh)) return -1;
     g_frame_fw = fw;
     g_frame_fh = fh;
     g_frame_loaded = 1;
@@ -1262,41 +1281,55 @@ static void frame_path_buf(char *out, size_t n)
 }
 
 #ifndef PANEL_HOST_PREVIEW
-/* 预取槽：看图时后台下载「下一张」，点下一张时命中则本地直读 */
-static pid_t g_pf_pid = -1;
-static int g_pf_idx = -1, g_pf_done = 0, g_pf_rot = 0, g_pf_zoom = 0, g_pf_fw = PHOTO_FRAME_W, g_pf_fh = PHOTO_FRAME_H;
-static char g_pf_path[320];
+/* 预取双槽：看图时后台下载「下一张 + 上一张」，切换时命中则本地直读（RGB565，传输减半） */
+typedef struct {
+    pid_t pid;
+    int idx, done, rot, zoom, fw, fh;
+    char path[320];
+} PfSlot;
+static PfSlot g_pf[2];
 
-static void photo_prefetch(PanelUI *ui, int idx)
+static void pf_kill(PfSlot *s)
+{
+    if (s->pid > 0) { kill(s->pid, SIGKILL); waitpid(s->pid, NULL, 0); s->pid = -1; }
+    s->done = 0;
+}
+
+static void photo_prefetch_dir(int slot, int idx)
 {
     char url[360];
     pid_t pid;
     int fw, fh, zl;
-    (void)ui;
+    PfSlot *s = &g_pf[slot];
     if (idx < 0 || idx >= g_photo_count) return;
-    if (g_pf_pid > 0) { kill(g_pf_pid, SIGKILL); waitpid(g_pf_pid, NULL, 0); g_pf_pid = -1; }
-    g_pf_done = 0;
-    g_pf_idx = idx;
-    g_pf_rot = g_photo_rot[idx] & 3;
+    pf_kill(s);
+    s->idx = idx;
+    s->rot = g_photo_rot[idx] & 3;
     zl = g_photo_zoom[idx] % 3;
-    g_pf_zoom = zl;
+    s->zoom = zl;
     photo_frame_dims_of(zl, &fw, &fh);
-    g_pf_fw = fw;
-    g_pf_fh = fh;
-    snprintf(g_pf_path, sizeof(g_pf_path), "%s/frame_pf.raw", g_tmp_dir);
-    snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=100&w=%d&h=%d",
-             srv_scheme(), g_srv, g_photo_ids[idx], g_pf_rot, fw, fh);
+    s->fw = fw;
+    s->fh = fh;
+    snprintf(s->path, sizeof(s->path), "%s/frame_pf%d.raw", g_tmp_dir, slot);
+    snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=100&w=%d&h=%d&fmt=565",
+             srv_scheme(), g_srv, g_photo_ids[idx], s->rot, fw, fh);
     pid = fork();
     if (pid == 0) {
         int fd = open("/dev/null", O_RDWR);
         if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
-        execl(g_busybox, "wget", "-q", "-T", "12", "-O", g_pf_path, url, (char *)NULL);
+        execl(g_busybox, "wget", "-q", "-T", "12", "-O", s->path, url, (char *)NULL);
         _exit(127);
     }
     if (pid > 0) {
-        g_pf_pid = pid;
-        panel_log("frame prefetch idx=%d", idx);
+        s->pid = pid;
+        panel_log("frame prefetch %s idx=%d", slot ? "prev" : "next", idx);
     }
+}
+
+static void photo_prefetch_around(int idx)
+{
+    photo_prefetch_dir(0, (idx + 1 < g_photo_count) ? idx + 1 : 0);
+    photo_prefetch_dir(1, (idx - 1 >= 0) ? idx - 1 : g_photo_count - 1);
 }
 #endif
 
@@ -1313,28 +1346,29 @@ static void photo_request(PanelUI *ui, int idx)
         pid_t pid;
         int fw, fh;
         photo_frame_dims(ui, &fw, &fh);
-        /* 命中预取：目标张已在本地文件，直接读入帧缓冲（秒开，不走网络） */
-        if (g_pf_done && g_pf_idx == idx && g_pf_rot == (ui->photo_rot & 3) && g_pf_zoom == ui->photo_zoom) {
-            FILE *pfp = fopen(g_pf_path, "rb");
-            if (pfp) {
-                size_t pn = fread(g_frame_buf, 1, (size_t)g_pf_fw * g_pf_fh * 4, pfp);
-                fclose(pfp);
-                if (pn == (size_t)g_pf_fw * g_pf_fh * 4) {
-                    g_frame_fw = g_pf_fw;
-                    g_frame_fh = g_pf_fh;
+        /* 命中预取：目标张已在本地文件，直接读入帧缓冲（秒开，不走网络）；双槽 next/prev */
+        {
+            int k;
+            for (k = 0; k < 2; k++) {
+                PfSlot *s = &g_pf[k];
+                if (!(s->done && s->idx == idx && s->rot == (ui->photo_rot & 3) && s->zoom == ui->photo_zoom)) continue;
+                if (photo_read_565(s->path, s->fw, s->fh)) {
+                    g_frame_fw = s->fw;
+                    g_frame_fh = s->fh;
                     g_frame_loaded = 1;
                     ui->photo_loaded_idx = idx;
                     ui->photo_pending = 0;
                     photo_pan_reset(ui);
-                    panel_log("frame prefetch hit idx=%d", idx);
-                    photo_prefetch(ui, (idx + 1 < g_photo_count) ? idx + 1 : 0);
+                    panel_log("frame prefetch hit (%s) idx=%d", k ? "prev" : "next", idx);
+                    photo_prefetch_around(idx);
                     return;
                 }
+                break;
             }
         }
         if (g_ph_pid > 0) { kill(g_ph_pid, SIGKILL); waitpid(g_ph_pid, NULL, 0); g_ph_pid = -1; }
         frame_path_buf(path, sizeof(path));
-        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=100&w=%d&h=%d",
+        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=100&w=%d&h=%d&fmt=565",
                  srv_scheme(), g_srv, g_photo_ids[idx], (ui->photo_rot & 3) * 90, fw, fh);
         pid = fork();
         if (pid == 0) {
@@ -1363,11 +1397,17 @@ static void photo_poll(PanelUI *ui, uint64_t tnow, int *need_redraw)
 #else
     int status = 0;
     pid_t r;
-    if (g_pf_pid > 0) {
-        int pst = 0;
-        if (waitpid(g_pf_pid, &pst, WNOHANG) == g_pf_pid) {
-            g_pf_pid = -1;
-            g_pf_done = (WIFEXITED(pst) && WEXITSTATUS(pst) == 0);
+    {
+        int si;
+        for (si = 0; si < 2; si++) {
+            PfSlot *s = &g_pf[si];
+            if (s->pid > 0) {
+                int pst = 0;
+                if (waitpid(s->pid, &pst, WNOHANG) == s->pid) {
+                    s->pid = -1;
+                    s->done = (WIFEXITED(pst) && WEXITSTATUS(pst) == 0);
+                }
+            }
         }
     }
     if (g_ph_pid <= 0) return;
@@ -1378,12 +1418,8 @@ static void photo_poll(PanelUI *ui, uint64_t tnow, int *need_redraw)
         g_ph_pid = -1;
         if (ok) {
             char path[320];
-            FILE *fp;
-            size_t want = (size_t)g_frame_fw * g_frame_fh * 4, n = 0;
             frame_path_buf(path, sizeof(path));
-            fp = fopen(path, "rb");
-            if (fp) { n = fread(g_frame_buf, 1, want, fp); fclose(fp); }
-            if (n == want) {
+            if (photo_read_565(path, g_frame_fw, g_frame_fh)) {
                 g_frame_loaded = 1;
                 ui->photo_loaded_idx = idx;
                 ui->photo_pending = 0;
@@ -1394,10 +1430,10 @@ static void photo_poll(PanelUI *ui, uint64_t tnow, int *need_redraw)
                           photo_zoom_pct(ui), (unsigned long long)(tnow - g_ph_t0));
                 *need_redraw = 1;
                 /* 后台预取下一张（浏览方向 +1），点「下一张」时本地文件直读 */
-                photo_prefetch(ui, (idx + 1 < g_photo_count) ? idx + 1 : 0);
+                photo_prefetch_around(idx);
                 return;
             }
-            panel_log("frame short read idx=%d n=%zu", idx, n);
+            panel_log("frame short read idx=%d", idx);
         } else {
             panel_log("frame fail idx=%d rc=%d", idx, WIFEXITED(status) ? WEXITSTATUS(status) : -1);
         }
@@ -2199,32 +2235,54 @@ static int list_entry_count(PanelUI *ui)
 }
 
 static int g_cv_pid = -1;
+static unsigned char g_cv_raw565[COVER_SIZE * COVER_SIZE * 2];
+
+/* RGB565 封面 -> g_cover_buf 字节流（R,G,B,0，与 draw_cover_art 的读取方式一致） */
+static int cover_read_565(const char *path)
+{
+    FILE *fp = fopen(path, "rb");
+    size_t want = (size_t)COVER_SIZE * COVER_SIZE * 2, n;
+    int i;
+    if (!fp) return 0;
+    n = fread(g_cv_raw565, 1, want, fp);
+    fclose(fp);
+    if (n != want) return 0;
+    {
+        uint8_t *dst = (uint8_t *)g_cover_buf;
+        const unsigned char *p = g_cv_raw565;
+        for (i = 0; i < COVER_SIZE * COVER_SIZE; i++) {
+            unsigned v = (unsigned)p[2 * i] | ((unsigned)p[2 * i + 1] << 8);
+            unsigned r8 = ((v >> 11) & 31), g6 = ((v >> 5) & 63), b5 = (v & 31);
+            r8 = (r8 << 3) | (r8 >> 2);
+            g6 = (g6 << 2) | (g6 >> 4);
+            b5 = (b5 << 3) | (b5 >> 2);
+            dst[4 * i] = (uint8_t)r8;
+            dst[4 * i + 1] = (uint8_t)g6;
+            dst[4 * i + 2] = (uint8_t)b5;
+            dst[4 * i + 3] = 0;
+        }
+    }
+    return 1;
+}
 static char g_cv_sid[20] = "";
 static uint64_t g_cv_t0 = 0, g_cv_deadline = 0, g_cv_next_try = 0;
 
 static void load_cover(PanelUI *ui, const char *sid)
 {
     char path[320], url[480], enc_id[32];
-    FILE *fp;
-    size_t want = (size_t)COVER_SIZE * COVER_SIZE * 4;
     ui->cover_attempted = 1;
     if (!sid || !sid[0]) { g_cover_loaded = 0; ui->cover_id[0] = 0; return; }
     snprintf(path, sizeof(path), "%s/cover.raw", g_tmp_dir);
 #ifdef PANEL_HOST_PREVIEW
     (void)url; (void)enc_id;
-    fp = fopen(path, "rb");
-    if (fp) {
-        size_t n = fread(g_cover_buf, 1, want, fp);
-        fclose(fp);
-        g_cover_loaded = (n == want);
-        if (g_cover_loaded) snprintf(ui->cover_id, sizeof(ui->cover_id), "%s", sid);
-    }
+    g_cover_loaded = cover_read_565(path);
+    if (g_cover_loaded) snprintf(ui->cover_id, sizeof(ui->cover_id), "%s", sid);
     ui->cover_attempted = 1;
 #else
     if (!g_srv[0]) return;
     if (g_cv_pid > 0) { kill(g_cv_pid, SIGKILL); waitpid(g_cv_pid, NULL, 0); g_cv_pid = -1; }
     url_encode(sid, enc_id, sizeof(enc_id));
-    snprintf(url, sizeof(url), "%s%s/api/cover?id=%s&raw=1&size=%d", srv_scheme(), g_srv, enc_id, COVER_SIZE);
+    snprintf(url, sizeof(url), "%s%s/api/cover?id=%s&raw=1&size=%d&fmt=565", srv_scheme(), g_srv, enc_id, COVER_SIZE);
     {
         pid_t pid = fork();
         if (pid == 0) {
@@ -2258,18 +2316,14 @@ static void cover_poll(PanelUI *ui, uint64_t tnow, int *need_redraw)
         g_cv_pid = -1;
         if (ok) {
             char path[320];
-            FILE *fp;
-            size_t want = (size_t)COVER_SIZE * COVER_SIZE * 4, n = 0;
             snprintf(path, sizeof(path), "%s/cover.raw", g_tmp_dir);
-            fp = fopen(path, "rb");
-            if (fp) { n = fread(g_cover_buf, 1, want, fp); fclose(fp); }
-            if (n == want) {
+            if (cover_read_565(path)) {
                 g_cover_loaded = 1;
                 snprintf(ui->cover_id, sizeof(ui->cover_id), "%s", g_cv_sid);
                 panel_log("cover %s: ok %llums", g_cv_sid, (unsigned long long)(tnow - g_cv_t0));
             } else {
                 g_cover_loaded = 0;
-                panel_log("cover short read %zu", n);
+                panel_log("cover short read %s", g_cv_sid);
             }
         } else {
             g_cover_loaded = 0;

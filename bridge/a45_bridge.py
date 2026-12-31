@@ -546,7 +546,7 @@ class Library:
         with self.lock:
             return self.photos.get(pid)
 
-    def prefetch_neighbors(self, pid, rot=0, zoom=100, W=None, H=None):
+    def prefetch_neighbors(self, pid, rot=0, zoom=100, W=None, H=None, fmt="bgrx"):
         """后台解码相邻两张照片进帧缓存，设备面板切上一张/下一张时直接命中缓存（秒开）。"""
         try:
             with self.lock:
@@ -563,7 +563,7 @@ class Library:
                         p = self.photos.get(ids[j])
                     if p:
                         try:
-                            self.frame_bytes(p, rot, zoom, W, H)
+                            self.frame_bytes(p, rot, zoom, W, H, fmt)
                         except Exception:
                             pass
         threading.Thread(target=work, daemon=True).start()
@@ -622,9 +622,9 @@ class Library:
             pass
         return data
 
-    def cover_raw(self, song, size=110):
+    def cover_raw(self, song, size=110, fmt="rgba"):
         """Square cover art as raw RGBA bytes (size*size*4) for the Walkman panel."""
-        key = (song.get("id"), int(size))
+        key = (song.get("id"), int(size), fmt)
         with self.lock:
             hit = self.cover_cache.get(key)
             if hit is not None:
@@ -639,7 +639,10 @@ class Library:
             if im.mode != "RGB":
                 im = im.convert("RGB")
             im = ImageOps.fit(im, (size, size), Image.LANCZOS)
-            raw = im.convert("RGBA").tobytes()
+            if fmt == "565":
+                raw = _pack_rgb565(im.tobytes() if im.mode == "RGB" else im.convert("RGB").tobytes())
+            else:
+                raw = im.convert("RGBA").tobytes()
         except Exception as e:
             log("cover_raw failed %s: %r" % (song.get("title"), e))
             return b""
@@ -718,7 +721,7 @@ class Library:
     FRAME_W = 480
     FRAME_H = 800
 
-    def frame_bytes(self, photo, rot=0, zoom=100, W=None, H=None):
+    def frame_bytes(self, photo, rot=0, zoom=100, W=None, H=None, fmt="bgrx"):
         """Return a W x H BGRX raw frame (letterboxed on black) for the Walkman framebuffer panel.
         Default 480x800; panel v4.1 asks w=480&h=528 to fill the photo viewport exactly.
         rot: 0/90/180/270 clockwise; zoom: percent 100..300 (centre crop, 150 = 1.5x 放大)."""
@@ -743,7 +746,7 @@ class Library:
             H = self.FRAME_H
         W = max(64, min(1600, W))
         H = max(64, min(1600, H))
-        key = (photo["id"], rot, zoom, W, H)
+        key = (photo["id"], rot, zoom, W, H, fmt)
         with self.lock:
             hit = self.frame_cache.get(key)
             if hit is not None:
@@ -771,11 +774,14 @@ class Library:
             canvas = Image.new("RGB", (W, H), (0, 0, 0))
             canvas.paste(im, ((W - im.width) // 2, (H - im.height) // 2))
             rgb = canvas.tobytes()
-            out = bytearray(W * H * 4)
-            out[0::4] = rgb[2::3]
-            out[1::4] = rgb[1::3]
-            out[2::4] = rgb[0::3]
-            data = bytes(out)
+            if fmt == "565":
+                data = _pack_rgb565(rgb)
+            else:
+                out = bytearray(W * H * 4)
+                out[0::4] = rgb[2::3]
+                out[1::4] = rgb[1::3]
+                out[2::4] = rgb[0::3]
+                data = bytes(out)
         except Exception as e:
             log("frame failed %s: %r" % (photo.get("name"), e))
             return b""
@@ -784,6 +790,24 @@ class Library:
             while len(self.frame_cache) > 32:
                 self.frame_cache.popitem(last=False)
         return data
+
+
+try:
+    import numpy as _np
+except Exception:
+    _np = None
+
+
+def _pack_rgb565(rgb):
+    """RGB888 bytes -> RGB565 little-endian bytes (2 bytes per pixel)."""
+    if _np is not None:
+        a = _np.frombuffer(rgb, dtype=_np.uint8).reshape(-1, 3).astype(_np.uint16)
+        v = ((a[:, 0] >> 3) << 11) | ((a[:, 1] >> 2) << 5) | (a[:, 2] >> 3)
+        return v.astype("<u2").tobytes()
+    rs = rgb[0::3]; gs = rgb[1::3]; bs = rgb[2::3]
+    import array as _ar
+    return _ar.array("H", [((rs[i] >> 3) << 11) | ((gs[i] >> 2) << 5) | (bs[i] >> 3)
+                           for i in range(len(rs))]).tobytes()
 
 
 LIB = None
@@ -887,7 +911,7 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         size = 110
                     size = max(32, min(256, size))
-                    raw = LIB.cover_raw(s, size)
+                    raw = LIB.cover_raw(s, size, q.get("fmt", "rgba"))
                     if not raw:
                         return self.send_bytes(b"no cover", "text/plain", code=404)
                     return self.send_bytes(raw, "application/octet-stream", cache="no-store")
@@ -917,11 +941,11 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_bytes(b"not found", "text/plain", code=404)
                     try:
                         LIB.prefetch_neighbors(p["id"], q.get("rot", "0"), q.get("zoom", "100"),
-                                               q.get("w"), q.get("h"))
+                                               q.get("w"), q.get("h"), q.get("fmt", "bgrx"))
                     except Exception:
                         pass
                     return self.send_bytes(LIB.frame_bytes(p, q.get("rot", "0"), q.get("zoom", "100"),
-                                                           q.get("w"), q.get("h")),
+                                                           q.get("w"), q.get("h"), q.get("fmt", "bgrx")),
                                            "application/octet-stream", cache="no-store")
                 p = LIB.get_photo(q.get("id", ""))
                 if not p:
