@@ -741,8 +741,8 @@ class Library:
             H = int(H) if H is not None else self.FRAME_H
         except Exception:
             H = self.FRAME_H
-        W = max(64, min(800, W))
-        H = max(64, min(800, H))
+        W = max(64, min(1600, W))
+        H = max(64, min(1600, H))
         key = (photo["id"], rot, zoom, W, H)
         with self.lock:
             hit = self.frame_cache.get(key)

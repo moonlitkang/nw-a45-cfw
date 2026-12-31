@@ -64,6 +64,8 @@
 #define COVER_SIZE 240
 #define PHOTO_FRAME_W 480
 #define PHOTO_FRAME_H 528
+#define PHOTO_FRAME_MAX_W 960
+#define PHOTO_FRAME_MAX_H 1056
 #define PHOTO_FRAME_BYTES ((size_t)PHOTO_FRAME_W * PHOTO_FRAME_H * 4)
 #define SONGS_PER_PAGE 4
 #define PHOTO_SLIDE_MS 4000
@@ -561,6 +563,7 @@ typedef struct {
     float set_vel;
     float scroll_f, set_f;   /* 惯性浮点累加位置 */
     int browse_loading;      /* 曲库异步加载中 */
+    int pan_x, pan_y;        /* 照片放大后视口在整幅帧内的左上角（平移） */
     int seek_drag;       /* 正在拖进度条 */
     int seek_preview;    /* 拖动预览位置(秒) */
     int pressing;        /* 手指按下中（按钮高亮） */
@@ -620,8 +623,9 @@ static int g_pl_off = 0;
 static int g_pl_total = 0;
 static int g_pl_pid = -1;
 static uint64_t g_pl_deadline = 0;
-static uint32_t g_frame_buf[PANEL_W * PANEL_H];
+static uint32_t g_frame_buf[PHOTO_FRAME_MAX_W * PHOTO_FRAME_MAX_H];
 static int g_frame_loaded = 0;
+static int g_frame_fw = PHOTO_FRAME_W, g_frame_fh = PHOTO_FRAME_H;
 static int g_debug_log = 0;   /* 1 when A40_PANEL_DEBUG is set: per-event touch/key logging */
 
 /* ---------------- state reading ---------------- */
@@ -1193,17 +1197,40 @@ static int photo_zoom_pct(const PanelUI *ui)
     return 100 + z * 50;
 }
 
+static int photo_frame_dims_of(int zoom_lvl, int *fw, int *fh)
+{
+    int z = 100 + (zoom_lvl < 0 ? 0 : zoom_lvl > 2 ? 2 : zoom_lvl) * 50;
+    *fw = PHOTO_FRAME_W * z / 100;
+    *fh = PHOTO_FRAME_H * z / 100;
+    return z;
+}
+
+static void photo_frame_dims(const PanelUI *ui, int *fw, int *fh)
+{
+    photo_frame_dims_of(ui->photo_zoom, fw, fh);
+}
+
+static void photo_pan_reset(PanelUI *ui)
+{
+    ui->pan_x = (g_frame_fw - PHOTO_FRAME_W) / 2;
+    ui->pan_y = (g_frame_fh - PHOTO_FRAME_H) / 2;
+    if (ui->pan_x < 0) ui->pan_x = 0;
+    if (ui->pan_y < 0) ui->pan_y = 0;
+}
+
 static int load_photo_frame(PanelUI *ui, int idx)
 {
     char path[320], url[360];
     FILE *fp;
-    size_t want = PHOTO_FRAME_BYTES;
+    int fw, fh;
+    size_t want;
     if (idx < 0 || idx >= g_photo_count) return -1;
+    photo_frame_dims(ui, &fw, &fh);
+    want = (size_t)fw * fh * 4;
     snprintf(path, sizeof(path), "%s/frame.raw", g_tmp_dir);
     if (g_srv[0]) {
-        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=%d&w=%d&h=%d",
-                 srv_scheme(), g_srv, g_photo_ids[idx], (ui->photo_rot & 3) * 90, photo_zoom_pct(ui),
-                 PHOTO_FRAME_W, PHOTO_FRAME_H);
+        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=100&w=%d&h=%d",
+                 srv_scheme(), g_srv, g_photo_ids[idx], (ui->photo_rot & 3) * 90, fw, fh);
         download_to_file(url, path, 12);
     }
     fp = fopen(path, "rb");
@@ -1213,8 +1240,11 @@ static int load_photo_frame(PanelUI *ui, int idx)
         fclose(fp);
         if (n != want) return -1;
     }
+    g_frame_fw = fw;
+    g_frame_fh = fh;
     g_frame_loaded = 1;
     ui->photo_loaded_idx = idx;
+    photo_pan_reset(ui);
     return 0;
 }
 
@@ -1234,22 +1264,28 @@ static void frame_path_buf(char *out, size_t n)
 #ifndef PANEL_HOST_PREVIEW
 /* 预取槽：看图时后台下载「下一张」，点下一张时命中则本地直读 */
 static pid_t g_pf_pid = -1;
-static int g_pf_idx = -1, g_pf_done = 0, g_pf_rot = 0, g_pf_zoom = 100;
+static int g_pf_idx = -1, g_pf_done = 0, g_pf_rot = 0, g_pf_zoom = 0, g_pf_fw = PHOTO_FRAME_W, g_pf_fh = PHOTO_FRAME_H;
 static char g_pf_path[320];
 
 static void photo_prefetch(PanelUI *ui, int idx)
 {
     char url[360];
     pid_t pid;
+    int fw, fh, zl;
+    (void)ui;
     if (idx < 0 || idx >= g_photo_count) return;
     if (g_pf_pid > 0) { kill(g_pf_pid, SIGKILL); waitpid(g_pf_pid, NULL, 0); g_pf_pid = -1; }
     g_pf_done = 0;
     g_pf_idx = idx;
-    g_pf_rot = (ui->photo_rot & 3);
-    g_pf_zoom = photo_zoom_pct(ui);
+    g_pf_rot = g_photo_rot[idx] & 3;
+    zl = g_photo_zoom[idx] % 3;
+    g_pf_zoom = zl;
+    photo_frame_dims_of(zl, &fw, &fh);
+    g_pf_fw = fw;
+    g_pf_fh = fh;
     snprintf(g_pf_path, sizeof(g_pf_path), "%s/frame_pf.raw", g_tmp_dir);
-    snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=%d&w=%d&h=%d",
-             srv_scheme(), g_srv, g_photo_ids[idx], g_pf_rot, g_pf_zoom, PHOTO_FRAME_W, PHOTO_FRAME_H);
+    snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=100&w=%d&h=%d",
+             srv_scheme(), g_srv, g_photo_ids[idx], g_pf_rot, fw, fh);
     pid = fork();
     if (pid == 0) {
         int fd = open("/dev/null", O_RDWR);
@@ -1275,16 +1311,21 @@ static void photo_request(PanelUI *ui, int idx)
     {
         char url[360], path[320];
         pid_t pid;
+        int fw, fh;
+        photo_frame_dims(ui, &fw, &fh);
         /* 命中预取：目标张已在本地文件，直接读入帧缓冲（秒开，不走网络） */
-        if (g_pf_done && g_pf_idx == idx && g_pf_rot == (ui->photo_rot & 3) && g_pf_zoom == photo_zoom_pct(ui)) {
+        if (g_pf_done && g_pf_idx == idx && g_pf_rot == (ui->photo_rot & 3) && g_pf_zoom == ui->photo_zoom) {
             FILE *pfp = fopen(g_pf_path, "rb");
             if (pfp) {
-                size_t pn = fread(g_frame_buf, 1, PHOTO_FRAME_BYTES, pfp);
+                size_t pn = fread(g_frame_buf, 1, (size_t)g_pf_fw * g_pf_fh * 4, pfp);
                 fclose(pfp);
-                if (pn == PHOTO_FRAME_BYTES) {
+                if (pn == (size_t)g_pf_fw * g_pf_fh * 4) {
+                    g_frame_fw = g_pf_fw;
+                    g_frame_fh = g_pf_fh;
                     g_frame_loaded = 1;
                     ui->photo_loaded_idx = idx;
                     ui->photo_pending = 0;
+                    photo_pan_reset(ui);
                     panel_log("frame prefetch hit idx=%d", idx);
                     photo_prefetch(ui, (idx + 1 < g_photo_count) ? idx + 1 : 0);
                     return;
@@ -1293,9 +1334,8 @@ static void photo_request(PanelUI *ui, int idx)
         }
         if (g_ph_pid > 0) { kill(g_ph_pid, SIGKILL); waitpid(g_ph_pid, NULL, 0); g_ph_pid = -1; }
         frame_path_buf(path, sizeof(path));
-        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=%d&w=%d&h=%d",
-                 srv_scheme(), g_srv, g_photo_ids[idx], (ui->photo_rot & 3) * 90, photo_zoom_pct(ui),
-                 PHOTO_FRAME_W, PHOTO_FRAME_H);
+        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=100&w=%d&h=%d",
+                 srv_scheme(), g_srv, g_photo_ids[idx], (ui->photo_rot & 3) * 90, fw, fh);
         pid = fork();
         if (pid == 0) {
             int fd = open("/dev/null", O_RDWR);
@@ -1304,7 +1344,11 @@ static void photo_request(PanelUI *ui, int idx)
             _exit(127);
         }
         if (pid > 0) {
-            g_ph_pid = pid; g_ph_idx = idx; g_ph_t0 = now_ms(); g_ph_deadline = g_ph_t0 + 9000;
+            g_frame_fw = fw;
+            g_frame_fh = fh;
+            g_ph_pid = pid; g_ph_idx = idx; g_ph_t0 = now_ms();
+            /* 大帧按带宽放宽超时：慢 WiFi（~300KB/s）下 4MB 也要 ~14s */
+            g_ph_deadline = g_ph_t0 + 9000 + (unsigned long long)((size_t)fw * fh * 4 / 250000);
             ui->photo_pending = idx + 1; ui->photo_req_ms = g_ph_t0;
             panel_log("frame req idx=%d rot=%d zoom=%d", idx, (ui->photo_rot & 3) * 90, photo_zoom_pct(ui));
         }
@@ -1335,7 +1379,7 @@ static void photo_poll(PanelUI *ui, uint64_t tnow, int *need_redraw)
         if (ok) {
             char path[320];
             FILE *fp;
-            size_t want = PHOTO_FRAME_BYTES, n = 0;
+            size_t want = (size_t)g_frame_fw * g_frame_fh * 4, n = 0;
             frame_path_buf(path, sizeof(path));
             fp = fopen(path, "rb");
             if (fp) { n = fread(g_frame_buf, 1, want, fp); fclose(fp); }
@@ -1345,6 +1389,7 @@ static void photo_poll(PanelUI *ui, uint64_t tnow, int *need_redraw)
                 ui->photo_pending = 0;
                 g_ph_retry = 0;
                 g_ph_tries = 0;
+                photo_pan_reset(ui);
                 panel_log("frame ok idx=%d rot=%d zoom=%d %llums", idx, (ui->photo_rot & 3) * 90,
                           photo_zoom_pct(ui), (unsigned long long)(tnow - g_ph_t0));
                 *need_redraw = 1;
@@ -3308,9 +3353,15 @@ static void render_photos(uint32_t *buf, PanelUI *ui, LanState *st)
         for (x = 0; x < PANEL_W; x++) row[x] = 0x00000000u;
     }
     if (g_frame_loaded) {
+        /* 放大后整幅帧大于视口：按 pan 平移取窗口；1x 时 pan=0 恰好整幅 */
+        int sx = ui->pan_x, sy = ui->pan_y;
+        if (sx > g_frame_fw - PHOTO_FRAME_W) sx = g_frame_fw - PHOTO_FRAME_W;
+        if (sy > g_frame_fh - PHOTO_FRAME_H) sy = g_frame_fh - PHOTO_FRAME_H;
+        if (sx < 0) sx = 0;
+        if (sy < 0) sy = 0;
         for (y = 0; y < PHOTO_FRAME_H; y++) {
             memcpy(buf + (size_t)(PHOTO_VIEW_Y0 + y) * PANEL_W,
-                   g_frame_buf + (size_t)y * PHOTO_FRAME_W,
+                   g_frame_buf + (size_t)(sy + y) * g_frame_fw + sx,
                    (size_t)PHOTO_FRAME_W * sizeof(uint32_t));
         }
     } else {
@@ -3707,6 +3758,7 @@ typedef struct {
     int moved;
     int mode;
     int scroll0;
+    int pan_x0, pan_y0;   /* 照片放大平移：按下时的视口起点 */
     int slider_id;
     uint64_t ht[20];
     int hy[20];
@@ -3774,7 +3826,11 @@ static void touch_down(TouchState *t, PanelUI *ui, int x, int y, uint64_t now)
     } else if (ui->page == 3) {
         if (y >= LIB_TOP) { t->mode = TM_SCROLL_LIB; t->scroll0 = ui->scroll_y; }
     } else if (ui->page == 1) {
-        if (y >= PHOTO_VIEW_Y0 && y < PHOTO_VIEW_Y1) t->mode = TM_PHOTO;
+        if (y >= PHOTO_VIEW_Y0 && y < PHOTO_VIEW_Y1) {
+            t->mode = TM_PHOTO;
+            t->pan_x0 = ui->pan_x;   /* 放大拖动平移的起点 */
+            t->pan_y0 = ui->pan_y;
+        }
     } else if (ui->page == 2) {
         if (y >= SET_VIEW_TOP && y < SET_VIEW_BOT) {
             int id = settings_row_at(ui, y);
@@ -3857,7 +3913,28 @@ static void touch_move(TouchState *t, PanelUI *ui, LanState *st, int x, int y, u
             break;
         }
         case TM_PHOTO:
-            t->moved = 1;
+            if (ui->photo_zoom > 0 && g_frame_loaded) {
+                /* 放大后拖动 = 平移视口（≥6px 才算拖动，轻点仍切换缩放） */
+                int mx = g_frame_fw - PHOTO_FRAME_W, my = g_frame_fh - PHOTO_FRAME_H;
+                if (adx >= 6 || ady >= 6) {
+                    t->moved = 1;
+                    if (mx > 0 || my > 0) {
+                        int vx = t->pan_x0 + (t->x0 - x);
+                        int vy = t->pan_y0 + (t->y0 - y);
+                        if (vx < 0 || mx <= 0) vx = 0;
+                        if (vx > mx) vx = mx;
+                        if (vy < 0 || my <= 0) vy = 0;
+                        if (vy > my) vy = my;
+                        if (vx != ui->pan_x || vy != ui->pan_y) {
+                            ui->pan_x = vx;
+                            ui->pan_y = vy;
+                            *need_redraw = 1;
+                        }
+                    }
+                }
+            } else {
+                t->moved = 1;
+            }
             break;
         default:
             break;
@@ -3922,8 +3999,11 @@ static void touch_up(TouchState *t, PanelUI *ui, LanState *st, uint64_t now, int
             show_toast(ui, C_WHITE, "音量 %d", st->vol);
             break;
         case TM_PHOTO:
-            if (dx <= -60) photo_step(ui, +1);
-            else if (dx >= 60) photo_step(ui, -1);
+            /* 放大时拖动 = 平移（不切图）；1x 时左右滑切上一张/下一张 */
+            if (ui->photo_zoom == 0) {
+                if (dx <= -60) photo_step(ui, +1);
+                else if (dx >= 60) photo_step(ui, -1);
+            }
             break;
         default:
             break;
