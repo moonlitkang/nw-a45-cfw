@@ -546,6 +546,28 @@ class Library:
         with self.lock:
             return self.photos.get(pid)
 
+    def prefetch_neighbors(self, pid, rot=0, zoom=100, W=None, H=None):
+        """后台解码相邻两张照片进帧缓存，设备面板切上一张/下一张时直接命中缓存（秒开）。"""
+        try:
+            with self.lock:
+                ids = list(self.photos.keys())
+            i = ids.index(pid)
+        except Exception:
+            return
+
+        def work():
+            for d in (1, -1):
+                j = i + d
+                if 0 <= j < len(ids):
+                    with self.lock:
+                        p = self.photos.get(ids[j])
+                    if p:
+                        try:
+                            self.frame_bytes(p, rot, zoom, W, H)
+                        except Exception:
+                            pass
+        threading.Thread(target=work, daemon=True).start()
+
     # ---------------- media helpers ----------------
     def cover_bytes(self, song):
         sid = song["id"]
@@ -696,8 +718,9 @@ class Library:
     FRAME_W = 480
     FRAME_H = 800
 
-    def frame_bytes(self, photo, rot=0, zoom=100):
-        """Return a fixed 480x800 BGRX raw frame (letterboxed on black) for the Walkman framebuffer panel.
+    def frame_bytes(self, photo, rot=0, zoom=100, W=None, H=None):
+        """Return a W x H BGRX raw frame (letterboxed on black) for the Walkman framebuffer panel.
+        Default 480x800; panel v4.1 asks w=480&h=528 to fill the photo viewport exactly.
         rot: 0/90/180/270 clockwise; zoom: percent 100..300 (centre crop, 150 = 1.5x 放大)."""
         try:
             rot = int(rot) % 360
@@ -710,7 +733,17 @@ class Library:
             zoom = 100
         if zoom > 300:
             zoom = 300
-        key = (photo["id"], rot, zoom)
+        try:
+            W = int(W) if W is not None else self.FRAME_W
+        except Exception:
+            W = self.FRAME_W
+        try:
+            H = int(H) if H is not None else self.FRAME_H
+        except Exception:
+            H = self.FRAME_H
+        W = max(64, min(800, W))
+        H = max(64, min(800, H))
+        key = (photo["id"], rot, zoom, W, H)
         with self.lock:
             hit = self.frame_cache.get(key)
             if hit is not None:
@@ -718,7 +751,6 @@ class Library:
                 return hit
         if Image is None:
             return b""
-        W, H = self.FRAME_W, self.FRAME_H
         try:
             im = Image.open(photo["path"])
             try:
@@ -883,7 +915,13 @@ class Handler(BaseHTTPRequestHandler):
                     p = LIB.get_photo(q.get("id", ""))
                     if not p:
                         return self.send_bytes(b"not found", "text/plain", code=404)
-                    return self.send_bytes(LIB.frame_bytes(p, q.get("rot", "0"), q.get("zoom", "100")),
+                    try:
+                        LIB.prefetch_neighbors(p["id"], q.get("rot", "0"), q.get("zoom", "100"),
+                                               q.get("w"), q.get("h"))
+                    except Exception:
+                        pass
+                    return self.send_bytes(LIB.frame_bytes(p, q.get("rot", "0"), q.get("zoom", "100"),
+                                                           q.get("w"), q.get("h")),
                                            "application/octet-stream", cache="no-store")
                 p = LIB.get_photo(q.get("id", ""))
                 if not p:

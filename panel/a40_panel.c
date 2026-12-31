@@ -62,6 +62,9 @@
 #define PHOTO_PAGE 500
 #define MAX_DIRS 96
 #define COVER_SIZE 240
+#define PHOTO_FRAME_W 480
+#define PHOTO_FRAME_H 528
+#define PHOTO_FRAME_BYTES ((size_t)PHOTO_FRAME_W * PHOTO_FRAME_H * 4)
 #define SONGS_PER_PAGE 4
 #define PHOTO_SLIDE_MS 4000
 
@@ -1194,12 +1197,13 @@ static int load_photo_frame(PanelUI *ui, int idx)
 {
     char path[320], url[360];
     FILE *fp;
-    size_t want = (size_t)PANEL_W * PANEL_H * 4;
+    size_t want = PHOTO_FRAME_BYTES;
     if (idx < 0 || idx >= g_photo_count) return -1;
     snprintf(path, sizeof(path), "%s/frame.raw", g_tmp_dir);
     if (g_srv[0]) {
-        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=%d",
-                 srv_scheme(), g_srv, g_photo_ids[idx], (ui->photo_rot & 3) * 90, photo_zoom_pct(ui));
+        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=%d&w=%d&h=%d",
+                 srv_scheme(), g_srv, g_photo_ids[idx], (ui->photo_rot & 3) * 90, photo_zoom_pct(ui),
+                 PHOTO_FRAME_W, PHOTO_FRAME_H);
         download_to_file(url, path, 12);
     }
     fp = fopen(path, "rb");
@@ -1240,8 +1244,9 @@ static void photo_request(PanelUI *ui, int idx)
         pid_t pid;
         if (g_ph_pid > 0) { kill(g_ph_pid, SIGKILL); waitpid(g_ph_pid, NULL, 0); g_ph_pid = -1; }
         frame_path_buf(path, sizeof(path));
-        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=%d",
-                 srv_scheme(), g_srv, g_photo_ids[idx], (ui->photo_rot & 3) * 90, photo_zoom_pct(ui));
+        snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=%d&w=%d&h=%d",
+                 srv_scheme(), g_srv, g_photo_ids[idx], (ui->photo_rot & 3) * 90, photo_zoom_pct(ui),
+                 PHOTO_FRAME_W, PHOTO_FRAME_H);
         pid = fork();
         if (pid == 0) {
             int fd = open("/dev/null", O_RDWR);
@@ -1274,7 +1279,7 @@ static void photo_poll(PanelUI *ui, uint64_t tnow, int *need_redraw)
         if (ok) {
             char path[320];
             FILE *fp;
-            size_t want = (size_t)PANEL_W * PANEL_H * 4, n = 0;
+            size_t want = PHOTO_FRAME_BYTES, n = 0;
             frame_path_buf(path, sizeof(path));
             fp = fopen(path, "rb");
             if (fp) { n = fread(g_frame_buf, 1, want, fp); fclose(fp); }
@@ -1570,11 +1575,11 @@ static void draw_icon(uint32_t *buf, int id, int cx, int cy, int size, uint32_t 
     if (ymin < 0) ymin = 0;
     if (ymax > PANEL_H) ymax = PANEL_H;
     switch (id) {
-        case ICON_PLAY: { /* filled right triangle, optically centered */
+        case ICON_PLAY: { /* filled RIGHT triangle ▶（竖边在左、尖朝右），光学居中 */
             int i, w = size * 3 / 5, bh = size * 4 / 5;
             int left = cx - w / 2 - size / 16;
             for (i = 0; i < w; i++) {
-                int fh = (i * bh) / w;
+                int fh = ((w - i) * bh) / w;
                 draw_rect_clip_y(buf, left + i, cy - fh / 2, 1, fh ? fh : 1, col, ymin, ymax);
             }
             break;
@@ -1583,14 +1588,22 @@ static void draw_icon(uint32_t *buf, int id, int cx, int cy, int size, uint32_t 
             draw_rect_clip_y(buf, cx - h * 3 / 5, cy - h * 4 / 5, size * 2 / 9, size * 8 / 10, col, ymin, ymax);
             draw_rect_clip_y(buf, cx + h * 3 / 5 - size * 2 / 9, cy - h * 4 / 5, size * 2 / 9, size * 8 / 10, col, ymin, ymax);
             break;
-        case ICON_PREV:
-            draw_rect_clip_y(buf, cx - h * 4 / 5, cy - h * 3 / 4, size / 8, size * 3 / 2, col, ymin, ymax);
-            draw_tri_left(buf, cx + h * 4 / 5, cy - h * 3 / 4, size * 3 / 2, size * 3 / 5 + size / 8, col);
+        case ICON_PREV: {   /* |◀  竖条在左 + 朝左的三角（draw_tri_right = 尖朝左） */
+            int bh = size * 6 / 5, ty = cy - bh / 2;
+            int bw = size / 8 + 2, gap = 3, tw = bh * 13 / 30;
+            int x0 = cx - (bw + gap + tw) / 2;
+            draw_rect_clip_y(buf, x0, ty, bw, bh, col, ymin, ymax);
+            draw_tri_right(buf, x0 + bw + gap, ty, bh, tw, col);
             break;
-        case ICON_NEXT:
-            draw_tri_right(buf, cx - h * 4 / 5, cy - h * 3 / 4, size * 3 / 2, size * 3 / 5, col);
-            draw_rect_clip_y(buf, cx + h * 3 / 5, cy - h * 3 / 4, size / 8, size * 3 / 2, col, ymin, ymax);
+        }
+        case ICON_NEXT: {   /* ▶|  朝右的三角（draw_tri_left = 尖朝右）+ 竖条在右 */
+            int bh = size * 6 / 5, ty = cy - bh / 2;
+            int bw = size / 8 + 2, gap = 3, tw = bh * 13 / 30;
+            int x0 = cx - (tw + gap + bw) / 2;
+            draw_tri_left(buf, x0 + tw, ty, bh, tw, col);
+            draw_rect_clip_y(buf, x0 + tw + gap, ty, bw, bh, col, ymin, ymax);
             break;
+        }
         case ICON_LIBRARY:
             draw_rect_clip_y(buf, cx - h * 4 / 5, cy - h * 3 / 4, size * 4 / 5, size / 6, col, ymin, ymax);
             draw_rect_clip_y(buf, cx - h * 4 / 5, cy - size / 12, size, size / 6, col, ymin, ymax);
@@ -2387,8 +2400,41 @@ typedef struct {
     int cpu_max_freq, cpu_scene, perf_tune;
     int chg_guard, chg_limit, chg_dac_limit, stc_en, key_combo;
     int sysui_auto;      /* ui_mode == panel */
+    int auto_bl;         /* 自动熄屏选项下标 0..4 -> 0/1/3/5/10 分钟（0=关闭） */
 } PanelSettings;
 static PanelSettings g_set;
+
+/* 自动熄屏时长（分钟），选项：关闭 / 1 / 3 / 5 / 10，默认 5 分钟；存 /data/a40_feat/panel_autobl */
+static const int g_autobl_mins[5] = {0, 1, 3, 5, 10};
+static const char *g_autobl_names[5] = {"关闭", "1 分钟", "3 分钟", "5 分钟", "10 分钟"};
+
+static const char *autobl_file(void)
+{
+    const char *e = getenv("A40_PANEL_AUTOBL_FILE");
+    return (e && e[0]) ? e : "/data/a40_feat/panel_autobl";
+}
+
+static int autobl_read(void)
+{
+    char buf[32];
+    if (read_file_line(autobl_file(), buf, sizeof(buf)) == 0) {
+        int mins = atoi(buf);
+        int i;
+        for (i = 0; i < 5; i++) if (g_autobl_mins[i] == mins) return i;
+    }
+    return 3;   /* 默认 5 分钟 */
+}
+
+static void autobl_write(int idx)
+{
+    FILE *fp;
+    if (idx < 0 || idx > 4) idx = 3;
+    fp = fopen(autobl_file(), "w");
+    if (!fp) { panel_log("autobl write failed (%s)", autobl_file()); return; }
+    fprintf(fp, "%d\n", g_autobl_mins[idx]);
+    fclose(fp);
+    panel_log("autobl -> %d min", g_autobl_mins[idx]);
+}
 
 static const char *feat_path(void)
 {
@@ -2478,7 +2524,7 @@ enum {
     SI_NC, SI_ASM, SI_NCINDAC, SI_NCUG, SI_NCAG, SI_NCBL, SI_NCBR, SI_NCHP,
     SI_BPCT, SI_BVOLT, SI_BSTAT, SI_BSRC, SI_BEST, SI_BL, SI_CHGG, SI_CHGL, SI_CHGDL,
     SI_CPUMF, SI_CPUSC, SI_PERFT, SI_STC,
-    SI_KEYC, SI_UIAUTO, SI_GONATIVE, SI_COUNT
+    SI_KEYC, SI_UIAUTO, SI_AUTOBL, SI_GONATIVE, SI_COUNT
 };
 typedef enum { SK_TOGGLE = 0, SK_ENUM, SK_SLIDER, SK_INFO, SK_ACTION } SetKind;
 typedef struct {
@@ -2520,6 +2566,7 @@ static const SetItem g_set_items[SI_COUNT] = {
     {NULL,        "智能场景 STC",  SK_TOGGLE, 0, 1, 1},
     {"界面与按键", "侧键组合",     SK_TOGGLE, 0, 1, 1},
     {NULL,        "面板替代原生界面", SK_TOGGLE, 0, 1, 1},
+    {NULL,        "自动熄屏",      SK_ENUM,   0, 4, 1},
     {NULL,        "切回索尼原生界面", SK_ACTION, 0, 0, 0},
 };
 
@@ -2559,12 +2606,13 @@ static void load_settings(void)
     if (g_set.nc_hp_type < 0 || g_set.nc_hp_type > 2) g_set.nc_hp_type = 2;
     ui_mode_read(m, sizeof(m));
     g_set.sysui_auto = (strcmp(m, "panel") == 0);
+    g_set.auto_bl = autobl_read();
     read_battery(&g_bat);
     battery_update_est(&g_bat);
     g_set.loaded = 1;
-    panel_log("settings loaded: vol=%d bl=%d nc=%d asm=%d gain=%d lowlat=%d dacdir=%d ca=%d fm=%d vpt=%d cpu=%d ui_auto=%d",
+    panel_log("settings loaded: vol=%d bl=%d nc=%d asm=%d gain=%d lowlat=%d dacdir=%d ca=%d fm=%d vpt=%d cpu=%d ui_auto=%d autobl=%d",
               g_set.vol, g_set.bl, g_set.nc_mode, g_set.asm_mode, g_set.gain, g_set.lowlat,
-              g_set.dac_direct, g_set.ca, g_set.fm, g_set.vpt, g_set.cpu_max_freq, g_set.sysui_auto);
+              g_set.dac_direct, g_set.ca, g_set.fm, g_set.vpt, g_set.cpu_max_freq, g_set.sysui_auto, g_set.auto_bl);
 }
 
 static const int g_cpu_freqs[5] = {598000, 747500, 1040000, 1196000, 1300000};
@@ -2610,6 +2658,7 @@ static int set_get_val(int id)
         case SI_STC: return g_set.stc_en;
         case SI_KEYC: return g_set.key_combo;
         case SI_UIAUTO: return g_set.sysui_auto;
+        case SI_AUTOBL: return g_set.auto_bl;
     }
     return 0;
 }
@@ -2648,6 +2697,7 @@ static void set_value_text(int id, char *out, size_t n)
         case SI_BSTAT: snprintf(out, n, "%s", battery_status_cn()); break;
         case SI_BSRC: battery_source_cn(out, n); break;
         case SI_BEST: battery_est_text(out, n); break;
+        case SI_AUTOBL: snprintf(out, n, "%s", (v >= 0 && v <= 4) ? g_autobl_names[v] : "?"); break;
         case SI_GONATIVE: snprintf(out, n, "退出面板"); break;
         default: snprintf(out, n, "%s", v ? "开" : "关"); break;
     }
@@ -2774,6 +2824,10 @@ static void set_apply(PanelUI *ui, LanState *st, int id, int v)
             ui_mode_write(v ? "panel" : "native");
             show_toast(ui, C_GREEN, v ? "面板将作为开机主界面" : "退出后将回到索尼原生界面");
             break;
+        case SI_AUTOBL:
+            g_set.auto_bl = v;
+            autobl_write(v);
+            break;
         case SI_GONATIVE:
             g_set.sysui_auto = 0;
             g_user_wants_native = 1;
@@ -2874,18 +2928,20 @@ static Rect R_lib_back(void)  { Rect r = {16, 52, 76, 46}; return r; }
 static Rect R_lib_seg_dir(void) { Rect r = {300, 54, 80, 44}; return r; }
 static Rect R_lib_seg_all(void) { Rect r = {384, 54, 80, 44}; return r; }
 
-/* photo page buttons (2 rows of 3, inside overlay above bottom nav) */
-static Rect R_p_prev(void)   { Rect r = {14, 572, 144, 56}; return r; }
-static Rect R_p_slide(void)  { Rect r = {168, 572, 144, 56}; return r; }
-static Rect R_p_next(void)   { Rect r = {322, 572, 144, 56}; return r; }
-static Rect R_p_rot(void)    { Rect r = {14, 640, 144, 56}; return r; }
-static Rect R_p_zoomin(void) { Rect r = {168, 640, 144, 56}; return r; }
-static Rect R_p_zoomout(void){ Rect r = {322, 640, 144, 56}; return r; }
-
-#define PHOTO_TOP_H     STATUS_H
-#define PHOTO_BOTTOM_Y  558
-#define PHOTO_VIEW_Y0   STATUS_H
-#define PHOTO_VIEW_Y1   PHOTO_BOTTOM_Y
+/* photo page: 状态栏 44 | 照片视口 480x528 (44..572) | 信息行 574..608 | 两行按钮 44px (612..656 / 662..706) | 底部导航 716 */
+#define PHOTO_VIEW_Y0   STATUS_H                       /* 44 */
+#define PHOTO_VIEW_H    528
+#define PHOTO_VIEW_Y1   (PHOTO_VIEW_Y0 + PHOTO_VIEW_H) /* 572 */
+#define PHOTO_INFO_Y    574
+#define PHOTO_BTN_Y1    612
+#define PHOTO_BTN_Y2    662
+#define PHOTO_BTN_H     44
+static Rect R_p_prev(void)   { Rect r = {14,  PHOTO_BTN_Y1, 144, PHOTO_BTN_H}; return r; }
+static Rect R_p_slide(void)  { Rect r = {168, PHOTO_BTN_Y1, 144, PHOTO_BTN_H}; return r; }
+static Rect R_p_next(void)   { Rect r = {322, PHOTO_BTN_Y1, 144, PHOTO_BTN_H}; return r; }
+static Rect R_p_rot(void)    { Rect r = {14,  PHOTO_BTN_Y2, 144, PHOTO_BTN_H}; return r; }
+static Rect R_p_zoomin(void) { Rect r = {168, PHOTO_BTN_Y2, 144, PHOTO_BTN_H}; return r; }
+static Rect R_p_zoomout(void){ Rect r = {322, PHOTO_BTN_Y2, 144, PHOTO_BTN_H}; return r; }
 
 static Rect R_set_reload(void) { Rect r = {368, 48, 96, 44}; return r; }
 
@@ -2911,13 +2967,8 @@ static int lib_max_scroll(PanelUI *ui)
 /* ---------------- status bar & bottom nav ---------------- */
 static void draw_status_bar(uint32_t *buf, PanelUI *ui)
 {
-    int i;
-    if (ui->page == 1) {
-        /* translucent over photo */
-        for (i = 0; i < STATUS_H * PANEL_W; i++) buf[i] = blend_rgb(buf[i], 0x000000u, 175);
-    } else {
-        draw_rect(buf, 0, 0, PANEL_W, STATUS_H, C_BG);
-    }
+    (void)ui;
+    draw_rect(buf, 0, 0, PANEL_W, STATUS_H, C_BG);
     /* WiFi signal bars */
     {
         uint32_t wc = g_net_wifi ? C_GREEN : C_RED;
@@ -3181,45 +3232,73 @@ static void render_library(uint32_t *buf, PanelUI *ui, LanState *st)
 }
 
 /* ---------------- page 1: 照片 ---------------- */
+static void draw_text_right(uint32_t *buf, int x_right, int y, const A40Font *font, uint32_t col, const char *s)
+{
+    int tw = measure_text(font, s);
+    draw_text(buf, x_right - tw, y, font, col, s, x_right + 2);
+}
+
 static void render_photos(uint32_t *buf, PanelUI *ui, LanState *st)
 {
-    int i;
+    int y;
     (void)st;
+    /* 整页深色底；照片视口（44..572）纯黑 letterbox，与桥按 480x528 输出的帧一致 */
+    draw_rect(buf, 0, 0, PANEL_W, PANEL_H, C_BG);
+    for (y = PHOTO_VIEW_Y0; y < PHOTO_VIEW_Y1; y++) {
+        uint32_t *row = buf + (size_t)y * PANEL_W;
+        int x;
+        for (x = 0; x < PANEL_W; x++) row[x] = 0x00000000u;
+    }
     if (g_frame_loaded) {
-        memcpy(buf, g_frame_buf, (size_t)PANEL_W * PANEL_H * 4);
+        for (y = 0; y < PHOTO_FRAME_H; y++) {
+            memcpy(buf + (size_t)(PHOTO_VIEW_Y0 + y) * PANEL_W,
+                   g_frame_buf + (size_t)y * PHOTO_FRAME_W,
+                   (size_t)PHOTO_FRAME_W * sizeof(uint32_t));
+        }
     } else {
         char lm[64];
-        memset(buf, 0, (size_t)PANEL_W * PANEL_H * 4);
         if (g_pl_loading) snprintf(lm, sizeof(lm), "正在加载相册 %d/%d", g_photo_count, g_pl_total > 0 ? g_pl_total : ui->photos_total);
         else if (g_photo_count > 0) snprintf(lm, sizeof(lm), "正在加载照片…");
         else snprintf(lm, sizeof(lm), "相册为空");
-        draw_center_text(buf, 240, 300, 400, &g_font_reg, C_WHITE, lm);
+        draw_center_text(buf, 240, PHOTO_VIEW_Y0 + PHOTO_VIEW_H / 2 - 12, 420, &g_font_reg, C_MUTED, lm);
     }
     draw_status_bar(buf, ui);
 
-    /* bottom control overlay (y 558..716) */
-    for (i = PHOTO_BOTTOM_Y * PANEL_W; i < NAV_Y * PANEL_W; i++) buf[i] = blend_rgb(buf[i], 0x000000u, 190);
+    /* 信息行（574..608）：左「第 N / M 张」，右状态徽标（加载中 / 幻灯片中 / 旋转·缩放） */
     {
         char hdr[48];
         if (ui->photos_total > 0) {
             int cur = (ui->photo_loaded_idx >= 0 ? ui->photo_loaded_idx : 0) + 1;
             snprintf(hdr, sizeof(hdr), "第 %d / %d 张", cur, ui->photos_total);
         } else snprintf(hdr, sizeof(hdr), "电脑相册");
-        draw_text(buf, 18, PHOTO_BOTTOM_Y + 2, &g_font_reg, C_WHITE, hdr, 360);
-        if (ui->photo_pending > 0) draw_text(buf, 360, PHOTO_BOTTOM_Y + 2, &g_font_reg, C_RED, "加载中", 466);
+        draw_text(buf, 18, PHOTO_INFO_Y, &g_font_reg, C_MUTED, hdr, 300);
+        if (ui->photo_pending > 0) {
+            draw_text_right(buf, 462, PHOTO_INFO_Y, &g_font_reg, C_RED, "加载中…");
+        } else if (ui->slide_on) {
+            draw_text_right(buf, 462, PHOTO_INFO_Y, &g_font_reg, C_RED, "幻灯片中");
+        } else {
+            char badge[48];
+            badge[0] = 0;
+            if (ui->photo_rot & 3) snprintf(badge, sizeof(badge), "旋转%d°", (ui->photo_rot & 3) * 90);
+            if (ui->photo_zoom > 0) {
+                size_t bl = strlen(badge);
+                snprintf(badge + bl, sizeof(badge) - bl, "%s%d%%", bl ? " · " : "", photo_zoom_pct(ui));
+            }
+            if (badge[0]) draw_text_right(buf, 462, PHOTO_INFO_Y, &g_font_reg, C_CYAN, badge);
+        }
     }
-    draw_soft_btn(buf, R_p_prev(), "上一张", 0, PHOTO_BOTTOM_Y, NAV_Y);
-    draw_soft_btn(buf, R_p_slide(), ui->slide_on ? "停止播放" : "幻灯片", ui->slide_on, PHOTO_BOTTOM_Y, NAV_Y);
-    draw_soft_btn(buf, R_p_next(), "下一张", 0, PHOTO_BOTTOM_Y, NAV_Y);
+    draw_soft_btn(buf, R_p_prev(), "上一张", 0, PHOTO_VIEW_Y1, NAV_Y);
+    draw_soft_btn(buf, R_p_slide(), ui->slide_on ? "停止播放" : "幻灯片", ui->slide_on, PHOTO_VIEW_Y1, NAV_Y);
+    draw_soft_btn(buf, R_p_next(), "下一张", 0, PHOTO_VIEW_Y1, NAV_Y);
     {
         char lbl[32];
         if (ui->photo_rot & 3) snprintf(lbl, sizeof(lbl), "旋转%d°", (ui->photo_rot & 3) * 90);
         else snprintf(lbl, sizeof(lbl), "旋转");
-        draw_soft_btn(buf, R_p_rot(), lbl, (ui->photo_rot & 3) ? 1 : 0, PHOTO_BOTTOM_Y, NAV_Y);
-        snprintf(lbl, sizeof(lbl), ui->photo_zoom > 0 ? "%d%%" : "放大", photo_zoom_pct(ui));
-        if (ui->photo_zoom == 0) snprintf(lbl, sizeof(lbl), "放大");
-        draw_soft_btn(buf, R_p_zoomin(), lbl, ui->photo_zoom > 0 ? 1 : 0, PHOTO_BOTTOM_Y, NAV_Y);
-        draw_soft_btn(buf, R_p_zoomout(), "缩小", 0, PHOTO_BOTTOM_Y, NAV_Y);
+        draw_soft_btn(buf, R_p_rot(), lbl, (ui->photo_rot & 3) ? 1 : 0, PHOTO_VIEW_Y1, NAV_Y);
+        if (ui->photo_zoom > 0) snprintf(lbl, sizeof(lbl), "%d%%", photo_zoom_pct(ui));
+        else snprintf(lbl, sizeof(lbl), "放大");
+        draw_soft_btn(buf, R_p_zoomin(), lbl, ui->photo_zoom > 0 ? 1 : 0, PHOTO_VIEW_Y1, NAV_Y);
+        draw_soft_btn(buf, R_p_zoomout(), "缩小", 0, PHOTO_VIEW_Y1, NAV_Y);
     }
     draw_nav(buf, ui);
 }
@@ -4271,6 +4350,15 @@ static void panel_wake_lock(int on)
 /* ---------------- 自检通道（验证用，不影响正常操作） ---------------- */
 static int g_sim_acted = 0;
 
+/* 点亮屏幕时的背光值：优先用设置页当前亮度（g_set.bl），其次启动时保存值，兜底 25 */
+static int wake_bl(int bl_saved)
+{
+    int v = g_set.bl;
+    if (v < 12) v = bl_saved;
+    if (v < 12) v = 25;
+    return v;
+}
+
 static void sim_poll(PanelUI *ui, LanState *st, int *need_redraw, uint64_t *tap_t0, int bl_saved)
 {
     char path[320], buf[160];
@@ -4288,6 +4376,15 @@ static void sim_poll(PanelUI *ui, LanState *st, int *need_redraw, uint64_t *tap_
     if (strncmp(buf, "tap ", 4) == 0) {
         int x = 0, y = 0;
         if (sscanf(buf + 4, "%d %d", &x, &y) == 2) {
+            /* 熄屏时第一次点屏只负责点亮（与真实触摸路径一致：吞掉这次点击，不触发控件） */
+            if (read_backlight() == 0) {
+                int v = wake_bl(bl_saved);
+                write_backlight(v);
+                panel_log("backlight wake on touch (sim) write=%d readback=%d", v, read_backlight());
+                *need_redraw = 1;
+                *tap_t0 = now_ms();
+                return;
+            }
             read_lan_state(st);
             panel_log("sim tap x=%d y=%d", x, y);
             handle_tap(ui, st, x, y);
@@ -4364,18 +4461,19 @@ static void sim_poll(PanelUI *ui, LanState *st, int *need_redraw, uint64_t *tap_
         *need_redraw = 1;
     } else if (strcmp(buf, "info") == 0) {
         settings_layout();
-        panel_log("uiinfo page=%d lib_y=%d lib_max=%d set_y=%d set_max=%d rows=%d", ui->page,
-                  ui->scroll_y, lib_max_scroll(ui), ui->set_scroll_y, set_max_scroll(), list_entry_count_plain(ui));
+        panel_log("uiinfo page=%d lib_y=%d lib_max=%d set_y=%d set_max=%d rows=%d bl=%d",
+                  ui->page, ui->scroll_y, lib_max_scroll(ui), ui->set_scroll_y, set_max_scroll(),
+                  list_entry_count_plain(ui), read_backlight());
         *need_redraw = 1;
     } else if (strcmp(buf, "wake") == 0) {
         if (read_backlight() == 0) {
-            write_backlight(bl_saved >= 12 ? bl_saved : 25);
+            write_backlight(wake_bl(bl_saved));
             panel_log("sim wake -> backlight on %d", read_backlight());
             *need_redraw = 1;
         }
     } else if (strcmp(buf, "pwr") == 0) {
         if (read_backlight() > 0) { write_backlight(0); panel_log("sim pwr -> backlight off"); }
-        else { write_backlight(bl_saved >= 12 ? bl_saved : 25); panel_log("sim pwr -> backlight on %d", read_backlight()); }
+        else { write_backlight(wake_bl(bl_saved)); panel_log("sim pwr -> backlight on %d", read_backlight()); }
         *need_redraw = 1;
         *tap_t0 = now_ms();
     } else if (strcmp(buf, "pwrlong") == 0) {
@@ -4437,7 +4535,6 @@ static int run_panel(PanelFB *fb, QsgGuard *qsg)
     TouchState ts;
     uint32_t *base_buf = NULL;
     int screen_off_idle = 0;
-    int wl_on = 1;
     int i;
 
     memset(&ts, 0, sizeof(ts));
@@ -4484,10 +4581,13 @@ static int run_panel(PanelFB *fb, QsgGuard *qsg)
                   inodes[i].min_x, inodes[i].max_x, inodes[i].min_y, inodes[i].max_y);
     }
     if (read_himax_sleep() == 1) write_himax_sleep(0);
+    /* 整个面板运行期间一直持有 wake_lock：熄屏只关背光不休眠，触摸/按键随时可点亮（WiFi 也不掉线） */
     panel_wake_lock(1);
     bl_saved = read_backlight();
     if (bl_saved < 12) { bl_saved = 25; write_backlight(bl_saved); }
-    panel_log("panel wake lock on, backlight=%d", bl_saved);
+    g_set.bl = bl_saved;
+    g_set.auto_bl = autobl_read();
+    panel_log("panel wake lock on (held for whole session), backlight=%d autobl=%dmin", bl_saved, g_autobl_mins[g_set.auto_bl]);
 
     menu_hold_on = is_hold_switch_on(icx_key_fd);
     g_hold_flag = menu_hold_on;
@@ -4541,12 +4641,8 @@ static int run_panel(PanelFB *fb, QsgGuard *qsg)
         qsg_guard_poll(qsg, on_qsg_pan, fb);
         tnow = now_ms();
         bl_now = read_backlight();
-        /* 熄屏时释放 wake_lock 让系统休眠省电（播放中 a40_lan 自有 wake_lock） */
-        if ((bl_now > 0 ? 1 : 0) != wl_on) {
-            wl_on = (bl_now > 0) ? 1 : 0;
-            panel_wake_lock(wl_on);
-            panel_log("wake_lock -> %d (bl=%d)", wl_on, bl_now);
-        }
+        /* 注：熄屏时不再释放 wake_lock。旧版一熄屏就 unlock → 系统 early_suspend，触摸事件收不到，
+         * 只能按电源键才能亮屏（用户反馈「用着用着就黑屏了」）。现在只关背光，CPU/触摸/WiFi 保持工作。 */
 
         /* network status: wlan0 IP every 2s, PC bridge ping every 5s */
         if (tnow >= g_net_next_wifi) {
@@ -4622,7 +4718,7 @@ static int run_panel(PanelFB *fb, QsgGuard *qsg)
                             continue;
                         }
                         if (ev.type == EV_KEY && ev.code == BTN_TOUCH && ev.value == 1 && read_backlight() == 0) {
-                            int v = bl_saved >= 12 ? bl_saved : 25;
+                            int v = wake_bl(bl_saved);
                             write_backlight(v);
                             panel_log("backlight wake on touch write=%d readback=%d", v, read_backlight());
                             node->waking = 1;
@@ -4695,7 +4791,7 @@ static int run_panel(PanelFB *fb, QsgGuard *qsg)
                         { uint64_t etk = now_ms(); if (etk > last_act_ms) last_act_ms = etk; }
                         screen_off_idle = 0;
                         if (ev.value == 1 && read_backlight() == 0) {
-                            int v = bl_saved >= 12 ? bl_saved : 25;
+                            int v = wake_bl(bl_saved);
                             write_backlight(v);
                             panel_log("backlight wake on key code=%u write=%d readback=%d", (unsigned)ev.code, v, read_backlight());
                             pwr_down_ms = (node->is_pwr && ev.code == A40_KEY_PWR) ? tnow : 0;
@@ -4718,7 +4814,7 @@ static int run_panel(PanelFB *fb, QsgGuard *qsg)
                                 } else {
                                     int v = read_backlight();
                                     if (v > 0) { write_backlight(0); panel_log("pwr -> backlight off"); }
-                                    else { int nv = bl_saved >= 12 ? bl_saved : 25; write_backlight(nv); panel_log("pwr -> backlight on %d", read_backlight()); }
+                                    else { int nv = wake_bl(bl_saved); write_backlight(nv); panel_log("pwr -> backlight on %d", read_backlight()); }
                                     need_full = 1;
                                 }
                             }
@@ -4795,15 +4891,24 @@ static int run_panel(PanelFB *fb, QsgGuard *qsg)
                 need_full = 1;
             }
             if (ui.toast[0] && tnow >= ui.toast_until) { ui.toast[0] = 0; need_full = 1; }
-            /* 空闲 3 分钟自动熄屏省电（音乐继续播放，点屏/按键唤醒；不像旧版直接退出面板）
+            /* 自动熄屏（设置页「自动熄屏」可选 关闭/1/3/5/10 分钟，默认 5 分钟）：
+             * 正在播放音乐、幻灯片放映、加载照片/曲库/封面时视为「在用」，不计空闲；
+             * 熄屏只关背光、wake_lock 一直持有，点屏或按任意键立即点亮。
              * 用最新时间且防下溢：tnow 是循环开头取的，可能早于本帧刚更新的 last_act_ms */
             {
                 uint64_t now2 = now_ms();
-                if (!screen_off_idle && bl_now > 0 && now2 > last_act_ms && now2 - last_act_ms > 180000) {
+                int busy = (strcmp(st.state, "playing") == 0) ||
+                           (ui.page == 1 && ui.slide_on) ||
+                           ui.photo_pending > 0 || g_ph_pid > 0 || g_pl_loading ||
+                           g_cv_pid > 0 || g_br_pid > 0;
+                int mins = g_autobl_mins[(g_set.auto_bl >= 0 && g_set.auto_bl <= 4) ? g_set.auto_bl : 3];
+                if (busy && now2 > last_act_ms) last_act_ms = now2;
+                if (!screen_off_idle && bl_now > 0 && mins > 0 && !busy &&
+                    now2 > last_act_ms && now2 - last_act_ms > (uint64_t)mins * 60000ULL) {
                     write_backlight(0);
                     screen_off_idle = 1;
-                    panel_log("idle 180s -> backlight off (stay in panel) idle_ms=%llu",
-                              (unsigned long long)(now2 - last_act_ms));
+                    panel_log("idle %dmin -> backlight off (stay in panel, touch/key wakes) idle_ms=%llu",
+                              mins, (unsigned long long)(now2 - last_act_ms));
                 }
             }
         }
@@ -4897,7 +5002,7 @@ static int run_panel(PanelFB *fb, QsgGuard *qsg)
     lan_action_sync("lan_stop", "", 7000);
     if (read_himax_sleep() == 1) write_himax_sleep(0);
     if (read_backlight() == 0) {
-        int v = bl_saved >= 12 ? bl_saved : 25;
+        int v = wake_bl(bl_saved);
         write_backlight(v);
     }
     panel_wake_lock(0);
@@ -5151,6 +5256,47 @@ static int run_layoutcheck(void)
             }
         }
         (void)errs_total;
+    }
+
+    /* ---- D2. photo page geometry (v4.1: 视口 480x528 + 独立信息行 + 两行按钮，互不遮挡) ---- */
+    {
+        const char *labels[6] = {"上一张", "停止播放", "下一张", "旋转270°", "200%", "缩小"};
+        Rect btns[6];
+        int i, j, errs = 0;
+        int L[4], R[4], I[4];
+        btns[0] = R_p_prev(); btns[1] = R_p_slide(); btns[2] = R_p_next();
+        btns[3] = R_p_rot(); btns[4] = R_p_zoomin(); btns[5] = R_p_zoomout();
+        lc_ok(PHOTO_FRAME_W == PANEL_W && PHOTO_VIEW_Y0 + PHOTO_FRAME_H == PHOTO_VIEW_Y1,
+              "photo frame 480x528 fills viewport exactly");
+        lc_ok(PHOTO_VIEW_Y0 == STATUS_H && PHOTO_VIEW_Y1 <= PHOTO_INFO_Y - 2,
+              "photo viewport sits between status bar and info row");
+        for (i = 0; i < 6; i++) {
+            int t0, b0, th, tw;
+            if (btns[i].y < PHOTO_VIEW_Y1 || btns[i].y + btns[i].h > NAV_Y - 6) errs++;
+            if (btns[i].x < 8 || btns[i].x + btns[i].w > PANEL_W - 8) errs++;
+            for (j = i + 1; j < 6; j++) if (rects_intersect(btns[i], btns[j])) errs++;
+            tw = measure_text(&g_font_reg, labels[i]);
+            ink_vmetrics(&g_font_reg, labels[i], &t0, &b0);
+            th = b0 - t0;
+            if (tw > btns[i].w - 12 || th > btns[i].h - 8) errs++;
+        }
+        snprintf(namebuf, sizeof(namebuf), "photo buttons in bounds, disjoint, labels fit (errs=%d)", errs);
+        lc_ok(errs == 0, namebuf);
+        /* info row: left count vs right badges, and clear of buttons */
+        ink_rect_of("第 6 / 7772 张", 18, PHOTO_INFO_Y, &g_font_reg, L);
+        ink_rect_of("旋转90° · 150%", 462 - measure_text(&g_font_reg, "旋转90° · 150%"), PHOTO_INFO_Y, &g_font_reg, R);
+        lc_ok(L[1] > PHOTO_VIEW_Y1 + 2 && L[3] < PHOTO_BTN_Y1 - 2, "photo info text between viewport and buttons");
+        lc_ok(!ir_overlap(L, R) && R[2] <= 462 && R[3] < PHOTO_BTN_Y1 - 2, "photo info badges clear of count and buttons");
+        ink_rect_of("幻灯片中", 462 - measure_text(&g_font_reg, "幻灯片中"), PHOTO_INFO_Y, &g_font_reg, I);
+        lc_ok(!ir_overlap(L, I) && I[3] < PHOTO_BTN_Y1 - 2, "photo slide badge clear of count and buttons");
+        ink_rect_of("加载中…", 462 - measure_text(&g_font_reg, "加载中…"), PHOTO_INFO_Y, &g_font_reg, I);
+        lc_ok(!ir_overlap(L, I) && I[3] < PHOTO_BTN_Y1 - 2, "photo loading badge clear of count and buttons");
+        /* photo page renders cleanly with placeholder + info + buttons */
+        ui.page = 1;
+        ui.photos_total = 7772;
+        ui.photo_loaded_idx = -1;
+        ui.photo_pending = 0;
+        render_photos(buf, &ui, &st);
     }
 
     /* ---- E. touch gesture regression tests ---- */

@@ -266,10 +266,38 @@ ls -l /tmp/st_shot.bmp
         time.sleep(2.0)
         self.step('相册内左滑切下一张', 'swipe 380 300 120 300 150', 'frame req', timeout=4)
         time.sleep(1.5)
-        self.step('点「放大」按钮', 'tap 240 668', 'zoom=', timeout=4)
+        self.step('点「下一张」按钮', 'tap 394 634', 'frame req', timeout=4)
+        time.sleep(1.5)
+        self.step('点「上一张」按钮', 'tap 86 634', 'frame req', timeout=4)
+        time.sleep(1.5)
+        self.step('点「放大」按钮', 'tap 240 684', 'zoom=', timeout=4)
         time.sleep(1.2)
-        self.step('点「缩小」', 'tap 394 668', 'zoom=', timeout=4)
+        self.step('点「缩小」', 'tap 394 684', 'zoom=', timeout=4)
         time.sleep(1.2)
+        self.step('点「幻灯片」开启', 'tap 240 634', 'slide on', timeout=3)
+        self.step('点「停止播放」关闭幻灯片', 'tap 240 634', 'slide off', timeout=3)
+        for k in range(4):   # 旋转 90/180/270/0 转回原样
+            self.step('点「旋转」第 %d 次' % (k + 1), 'tap 86 684', 'frame req', timeout=4)
+            time.sleep(1.2)
+
+        # 3b. 熄屏/点亮：熄屏只关背光、wake_lock 一直持有（系统不休眠，触摸可达）；点屏第一次只点亮不触发控件
+        print('\n== 熄屏与点亮 ==')
+        base = len(self.log_text())
+        self.sim('pwr', 0.6)
+        self.sim('info', 0.5)
+        m = re.search(r'bl=(\d+)', self.log_text()[base:])
+        self.check('模拟熄屏后背光为 0', m is not None and int(m.group(1)) == 0, 'bl=%s' % (m.group(1) if m else None))
+        wl_log = self.log_text()
+        self.check('面板启动即持有 wake_lock 并全程保持', 'panel wake lock on (held for whole session)' in wl_log)
+        self.check('熄屏时未释放 wake_lock（不再出现 wake_lock -> 0）', 'wake_lock -> 0' not in wl_log[base:])
+        base = len(self.log_text())
+        self.sim('tap 240 300', 0.9)   # 熄屏时第一次点屏只负责点亮（不触发缩放）
+        lg = self.log_text()[base:]
+        self.check('熄屏后点屏立即点亮', 'backlight wake on touch' in lg)
+        self.sim('info', 0.5)
+        m = re.search(r'bl=(\d+)', self.log_text()[base:])
+        self.check('点亮后背光恢复 > 0', m is not None and int(m.group(1)) > 0, 'bl=%s' % (m.group(1) if m else None))
+        self.check('点亮那次点击被吞掉（未触发照片缩放）', 'zoom=' not in lg)
 
         # 4. 设置页 + 抛动 + 开关/滑块
         print('\n== 设置页交互 ==')
