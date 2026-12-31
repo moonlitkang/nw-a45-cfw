@@ -1231,6 +1231,39 @@ static void frame_path_buf(char *out, size_t n)
     snprintf(out, n, "%s/frame.raw", g_tmp_dir);
 }
 
+#ifndef PANEL_HOST_PREVIEW
+/* 预取槽：看图时后台下载「下一张」，点下一张时命中则本地直读 */
+static pid_t g_pf_pid = -1;
+static int g_pf_idx = -1, g_pf_done = 0, g_pf_rot = 0, g_pf_zoom = 100;
+static char g_pf_path[320];
+
+static void photo_prefetch(PanelUI *ui, int idx)
+{
+    char url[360];
+    pid_t pid;
+    if (idx < 0 || idx >= g_photo_count) return;
+    if (g_pf_pid > 0) { kill(g_pf_pid, SIGKILL); waitpid(g_pf_pid, NULL, 0); g_pf_pid = -1; }
+    g_pf_done = 0;
+    g_pf_idx = idx;
+    g_pf_rot = (ui->photo_rot & 3);
+    g_pf_zoom = photo_zoom_pct(ui);
+    snprintf(g_pf_path, sizeof(g_pf_path), "%s/frame_pf.raw", g_tmp_dir);
+    snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=%d&w=%d&h=%d",
+             srv_scheme(), g_srv, g_photo_ids[idx], g_pf_rot, g_pf_zoom, PHOTO_FRAME_W, PHOTO_FRAME_H);
+    pid = fork();
+    if (pid == 0) {
+        int fd = open("/dev/null", O_RDWR);
+        if (fd >= 0) { dup2(fd, 0); dup2(fd, 1); dup2(fd, 2); if (fd > 2) close(fd); }
+        execl(g_busybox, "wget", "-q", "-T", "12", "-O", g_pf_path, url, (char *)NULL);
+        _exit(127);
+    }
+    if (pid > 0) {
+        g_pf_pid = pid;
+        panel_log("frame prefetch idx=%d", idx);
+    }
+}
+#endif
+
 static void photo_request(PanelUI *ui, int idx)
 {
     if (idx < 0 || idx >= g_photo_count) return;
@@ -1242,6 +1275,22 @@ static void photo_request(PanelUI *ui, int idx)
     {
         char url[360], path[320];
         pid_t pid;
+        /* 命中预取：目标张已在本地文件，直接读入帧缓冲（秒开，不走网络） */
+        if (g_pf_done && g_pf_idx == idx && g_pf_rot == (ui->photo_rot & 3) && g_pf_zoom == photo_zoom_pct(ui)) {
+            FILE *pfp = fopen(g_pf_path, "rb");
+            if (pfp) {
+                size_t pn = fread(g_frame_buf, 1, PHOTO_FRAME_BYTES, pfp);
+                fclose(pfp);
+                if (pn == PHOTO_FRAME_BYTES) {
+                    g_frame_loaded = 1;
+                    ui->photo_loaded_idx = idx;
+                    ui->photo_pending = 0;
+                    panel_log("frame prefetch hit idx=%d", idx);
+                    photo_prefetch(ui, (idx + 1 < g_photo_count) ? idx + 1 : 0);
+                    return;
+                }
+            }
+        }
         if (g_ph_pid > 0) { kill(g_ph_pid, SIGKILL); waitpid(g_ph_pid, NULL, 0); g_ph_pid = -1; }
         frame_path_buf(path, sizeof(path));
         snprintf(url, sizeof(url), "%s%s/api/photo?id=%s&frame=1&rot=%d&zoom=%d&w=%d&h=%d",
@@ -1270,6 +1319,13 @@ static void photo_poll(PanelUI *ui, uint64_t tnow, int *need_redraw)
 #else
     int status = 0;
     pid_t r;
+    if (g_pf_pid > 0) {
+        int pst = 0;
+        if (waitpid(g_pf_pid, &pst, WNOHANG) == g_pf_pid) {
+            g_pf_pid = -1;
+            g_pf_done = (WIFEXITED(pst) && WEXITSTATUS(pst) == 0);
+        }
+    }
     if (g_ph_pid <= 0) return;
     r = waitpid(g_ph_pid, &status, WNOHANG);
     if (r == g_ph_pid) {
@@ -1292,6 +1348,8 @@ static void photo_poll(PanelUI *ui, uint64_t tnow, int *need_redraw)
                 panel_log("frame ok idx=%d rot=%d zoom=%d %llums", idx, (ui->photo_rot & 3) * 90,
                           photo_zoom_pct(ui), (unsigned long long)(tnow - g_ph_t0));
                 *need_redraw = 1;
+                /* 后台预取下一张（浏览方向 +1），点「下一张」时本地文件直读 */
+                photo_prefetch(ui, (idx + 1 < g_photo_count) ? idx + 1 : 0);
                 return;
             }
             panel_log("frame short read idx=%d n=%zu", idx, n);

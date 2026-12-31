@@ -58,7 +58,7 @@ Sony Walkman NW-A45（MT8590，官方固件 V1.10 + CFW 底座）的改造工程
 | `panel/qsg_guard.c/.h` | QSG（高通车载图形）系统调用保护层 |
 | `panel/deploy/on_key_action.sh` | 侧键动作：`open_menu` 关闭旧面板（SIGTERM + 最多等 4s 完整清理）再拉起，并同步 `ui_mode` |
 | `panel/gen_panel_font.py` | 由字库生成 `a40_panel_font.h`（生成物 ~35MB，不入库，构建前自行生成；改中文文案后必须重跑） |
-| `panel/panel_selftest.py` | 面板 v4 全流程自测（41 项断言，纯 WiFi HTTP，自动发现 IP） |
+| `panel/panel_selftest.py` | 面板全流程自测（55 项断言，纯 WiFi HTTP，自动发现 IP） |
 | `bridge/a45_bridge.py` | 电脑桥：`/api/ping`、`/api/songs`、`/api/browse`、`/api/photos`、`/api/pcm`、`/api/cover`（`raw=1&size=N` 任意尺寸）、`/api/photo?frame=1&w=&h=`（按面板视口尺寸出图，v4.1）+ 相邻照片后台预取（切图秒开，v4.2） |
 | `bridge/config.example.json` | 配置模板（`music_dirs` / `photo_dirs`，真实 `config.json` 不入库） |
 | `tools/remote_flash.py` | 设备发现（写 `.last_host`）、状态、开关面板、`push <target> --restart`（目标含 panel/keyd/api/lan/tools/guard/uiguard/start_web/on_key/...） |
