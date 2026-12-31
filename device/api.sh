@@ -1,5 +1,16 @@
 #!/bin/sh
 
+# Fast path for LAN streaming control: exec a40_lan.sh before parsing this whole
+# script (saves the multi-fork query parse + mkdir on the latency-critical path).
+# Only the exact streaming actions are matched (lan_cache & co. stay on the slow path).
+case "${QUERY_STRING%%&*}" in
+    cmd=lan_play|cmd=lan_pause|cmd=lan_resume|cmd=lan_stop|cmd=lan_seek|cmd=lan_volume|cmd=lan_status)
+        _la="${QUERY_STRING#cmd=}"; _la="${_la%%&*}"
+        _lsh="${A40_SCRIPT_DIR:-/system/etc/cfw_web}/a40_lan.sh"
+        [ -x "$_lsh" ] && exec "$_lsh" "$_la"
+        ;;
+esac
+
 BB=/xbin/busybox
 [ -x "$BB" ] || BB=""
 
@@ -306,6 +317,7 @@ fw_target_paths() {
         wifi_boot) echo "/system/etc/cfw_wifi/wifi_boot_cfw.sh" ;;
         mix)       echo "/system/etc/cfw_web/bin/a40_mix" ;;
         guard)     echo "/system/etc/cfw_web/a40_keyd_guard.sh" ;;
+        uiguard)   echo "/system/etc/cfw_web/a40_ui_guard.sh" ;;
         *) return 1 ;;
     esac
 }
@@ -1190,6 +1202,13 @@ EOF
                 AG=`printf '%s\n' "$BODY" | $BB tr '&' '\n' | $BB awk -F '=' '$1=="amb_gain"{print $2; exit}' | url_decode | $BB tr -d ' \t\r'`
                 HP=`printf '%s\n' "$BODY" | $BB tr '&' '\n' | $BB awk -F '=' '$1=="hp_type"{print $2; exit}' | url_decode | $BB tr -d ' \t\r'`
                 SAVE=`printf '%s\n' "$BODY" | $BB tr '&' '\n' | $BB awk -F '=' '$1=="save"{print $2; exit}' | url_decode | $BB tr -d ' \t\r'`
+                [ -n "$NM" ] || NM=`get_qs_param mode`
+                [ -n "$UG" ] || UG=`get_qs_param user_gain`
+                [ -n "$BL" ] || BL=`get_qs_param base_l`
+                [ -n "$BR" ] || BR=`get_qs_param base_r`
+                [ -n "$AG" ] || AG=`get_qs_param amb_gain`
+                [ -n "$HP" ] || HP=`get_qs_param hp_type`
+                [ -n "$SAVE" ] || SAVE=`get_qs_param save`
                 case "$NM" in 0|1|2|3|4|5|6|7) set_nc_mode "$NM" ;; esac
                 set --
                 case "$UG" in ''|*[!0-9]*) ;; *) [ "$UG" -ge 0 ] && [ "$UG" -le 30 ] && { "$AMIXER" cset numid=3 "$UG" >/dev/null 2>&1; [ "$SAVE" = "1" ] && set -- "$@" "NC_USER_GAIN=$UG"; } ;; esac
@@ -2003,11 +2022,13 @@ EOF
         pid_alive "$PANEL_PIDF" && is_open=1
         if [ "$CMD" != "panel_status" ] && [ -f "$PANEL_SH" ]; then
             if [ "$is_open" = "1" ] && [ "$CMD" != "panel_open" ]; then
+                echo native > /data/a40_feat/ui_mode 2>/dev/null
                 kill `$BB cat "$PANEL_PIDF" 2>/dev/null` 2>/dev/null
                 $BB sleep 2
                 is_open=0
             elif [ "$is_open" = "0" ] && [ "$CMD" != "panel_close" ]; then
-                $BB sh "$PANEL_SH" open_menu >/dev/null 2>&1
+                echo panel > /data/a40_feat/ui_mode 2>/dev/null
+                $BB setsid /system/etc/.a40_feat/bin/a40_panel </dev/null >/dev/null 2>&1 &
                 $BB sleep 2
                 is_open=0
                 pid_alive "$PANEL_PIDF" && is_open=1
@@ -2141,7 +2162,7 @@ EOF
                     kill "$_old" 2>/dev/null
                     fw_wait_gone "$_old"
                 fi
-                $BB sh /system/etc/.a40_feat/on_key_action.sh open_menu >/dev/null 2>&1
+                $BB setsid /system/etc/.a40_feat/bin/a40_panel </dev/null >/dev/null 2>&1 &
                 _w=0
                 while [ "$_w" -lt 50 ]; do
                     pid_alive "$TMP_DIR/a40_panel.pid" && break

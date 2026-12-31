@@ -1,170 +1,244 @@
 #!/xbin/busybox sh
 # a40_lan.sh - LAN music streaming module for NW-A45 web console
 # Plays raw PCM streamed from a45_bridge.py (PC) via wget | aplay -> ALSA hw:0,1
+#
+# Optimized 2026-12-31 (v2, target < 200ms end-to-end):
+#  - zero-fork state reads (rd(): IFS read into a global, no `readf` command-substitution subshell)
+#  - single-pass query-string parser: awk emits "key<TAB>value" lines, read+eval assigns (no quoting bugs)
+#  - single-process mixer helper /system/etc/cfw_web/bin/a40_mix (writes only changed controls)
+#  - stop_stream: no fixed sleep; waits on /proc/<pid> only; no pkill forks
+#  - busy flag is a 1-byte file ([ -s ]), cleared with `: >` instead of rm
+#  - status_json: one date call shared with the action (NOW), shell-builtin JSON escaping
+#  - playback holds wake_lock a40_lan_play; released on pause/stop/end
+#  - pause keeps mixer applied (resume is instant); stop/end restore stock mixer (in background)
 
 BB=/xbin/busybox
 BBW=/system/etc/cfw_web/bin/busybox
 AMIXER=/system/bin/amixer
+MIX=/system/etc/cfw_web/bin/a40_mix
 APLAY=/system/bin/aplay
 D=/data/a40_lan
 T=/tmp/a40_lan
-mkdir -p "$D" "$T" 2>/dev/null
+[ -d "$D" ] || $BB mkdir -p "$D" 2>/dev/null
+[ -d "$T" ] || $BB mkdir -p "$T" 2>/dev/null
 
 ACTION="$1"
 POST_BODY=""
 if [ "${REQUEST_METHOD:-GET}" = "POST" ] && [ -n "${CONTENT_LENGTH:-}" ] && [ "$CONTENT_LENGTH" -gt 0 ] 2>/dev/null; then
     POST_BODY=`$BB head -c "$CONTENT_LENGTH"`
 fi
-log() { echo "[`$BB date '+%m-%d %H:%M:%S'`] $*" >> "$D/lan.log"; }
+# fork-free log: timestamp = uptime seconds
+log() { read -r _up _ < /proc/uptime 2>/dev/null; echo "[up ${_up%%.*}] $*" >> "$D/lan.log" 2>/dev/null; }
 jsonh() { printf "Content-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"; }
-json_esc() {
-    $BB awk 'BEGIN{ORS=""}{gsub(/\\/,"\\\\");gsub(/"/,"\\\"");gsub(/\t/,"\\t");gsub(/\r/,"");if(NR>1)printf "\\n";printf "%s",$0}'
+# shell-only JSON string escape -> result in $_j (no forks)
+jesc() {
+    _j="$1"
+    _j="${_j//\\/\\\\}"
+    _j="${_j//\"/\\\"}"
+    _j="${_j//	/\\t}"
 }
-url_decode() {
-    $BB awk 'BEGIN{for(i=0;i<256;i++){h[sprintf("%02X",i)]=sprintf("%c",i);h[sprintf("%02x",i)]=sprintf("%c",i)}}{gsub(/\+/," ");out="";n=length($0);i=1;while(i<=n){c=substr($0,i,1);if(c=="%"&&i+2<=n){x=substr($0,i+1,2);if(x in h){out=out h[x];i+=3;continue}}out=out c;i++}print out}'
-}
-get_param() {
-    key="$1"
-    _v=`printf '%s' "$QUERY_STRING" | $BB tr '&' '\n' | $BB awk -v k="$key" '{p=index($0,"=");if(p>1&&substr($0,1,p-1)==k){print substr($0,p+1);exit}}' | url_decode`
-    if [ -z "$_v" ] && [ -n "$POST_BODY" ]; then
-        _v=`printf '%s' "$POST_BODY" | $BB tr '&' '\n' | $BB awk -v k="$key" '{p=index($0,"=");if(p>1&&substr($0,1,p-1)==k){print substr($0,p+1);exit}}' | url_decode`
-    fi
-    printf '%s' "$_v"
-}
-readf() { [ -r "$1" ] && { IFS= read -r _v < "$1"; printf '%s' "$_v"; } || printf '%s' "$2"; }
+# rd <file> [default] -> sets _rdv (no subshell, no fork)
+rd() { IFS= read -r _rdv < "$1" 2>/dev/null || _rdv="$2"; [ -n "$_rdv" ] || _rdv="$2"; }
 is_int() { case "$1" in ''|*[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 pid_alive() { [ -n "$1" ] && [ -d "/proc/$1" ]; }
 
-mix_get() {
-    "$AMIXER" -c 0 cget "numid=$1" 2>/dev/null | $BB sed -n 's/.*: values=\([^ ]*\).*/\1/p' | $BB head -n 1 | $BB tr -d '\r\n '
+# Parse QUERY_STRING (+ POST body) once into Q_<key> shell variables.
+# awk URL-decodes and prints "Q_key<TAB>value" lines; the shell reads them with a
+# builtin `read` and assigns via indirect eval (assignment context: no word splitting,
+# no globbing, no re-expansion of the value -> quotes/spaces/$ are all safe).
+load_params() {
+    _src="$QUERY_STRING"
+    [ -n "$POST_BODY" ] && _src="$_src&$POST_BODY"
+    [ -n "$_src" ] || return 0
+    _code=`printf '%s' "$_src" | $BB awk '
+    BEGIN { for (i = 0; i < 256; i++) { h[sprintf("%02X", i)] = sprintf("%c", i); h[sprintf("%02x", i)] = sprintf("%c", i) } }
+    {
+        n = split($0, p, "&")
+        for (i = 1; i <= n; i++) {
+            e = index(p[i], "=")
+            if (e < 2) continue
+            k = substr(p[i], 1, e - 1)
+            if (k !~ /^[A-Za-z_][A-Za-z0-9_]*$/) continue
+            v = substr(p[i], e + 1)
+            gsub(/\+/, " ", v)
+            o = ""; L = length(v); j = 1
+            while (j <= L) {
+                c = substr(v, j, 1)
+                if (c == "%" && j + 2 <= L) {
+                    x = substr(v, j + 1, 2)
+                    if (x in h) { o = o h[x]; j += 3; continue }
+                }
+                o = o c; j++
+            }
+            printf "Q_%s\t%s\n", k, o
+        }
+    }'`
+    while IFS='	' read -r _k _v; do
+        [ -n "$_k" ] && eval "$_k=\$_v"
+    done <<EOF
+$_code
+EOF
 }
-mix_set() { "$AMIXER" -c 0 cset "numid=$1" "$2" >/dev/null 2>&1; }
+gp() { eval "$1=\${Q_$2:-}"; }
+
+mix_get() {
+    if [ -x "$MIX" ]; then "$MIX" get "$1" 2>/dev/null
+    else "$AMIXER" -c 0 cget "numid=$1" 2>/dev/null | $BB sed -n 's/.*: values=\([^ ]*\).*/\1/p' | $BB head -n 1 | $BB tr -d '\r\n '; fi
+}
+mix_set() {
+    if [ -x "$MIX" ]; then "$MIX" set "$1" "$2" >/dev/null 2>&1
+    else "$AMIXER" -c 0 cset "numid=$1" "$2" >/dev/null 2>&1; fi
+}
 
 save_mixer() {
     [ -f "$D/mixer.saved" ] && return 0
-    : > "$D/mixer.saved"
-    for n in 43 16 17 14 25 27 10 42; do
-        echo "$n=$(mix_get $n)" >> "$D/mixer.saved"
-    done
+    if [ -x "$MIX" ]; then
+        "$MIX" save "$D/mixer.saved" >/dev/null 2>&1
+    else
+        : > "$D/mixer.saved"
+        for n in 43 16 17 14 25 27 10 42; do
+            echo "$n=$(mix_get $n)" >> "$D/mixer.saved"
+        done
+    fi
     log "mixer saved"
 }
 apply_mixer() {
-    v=`readf "$D/vol" 14`
+    rd "$D/vol" 14; v="$_rdv"
     is_int "$v" || v=14
     [ "$v" -ge 1 ] || v=1
     [ "$v" -le 120 ] || v=120
-    mix_set 43 1
-    mix_set 16 0
-    mix_set 17 0
-    mix_set 14 0
-    mix_set 25 1
-    mix_set 27 1
-    mix_set 42 100
-    mix_set 10 "$v"
+    if [ -x "$MIX" ]; then
+        "$MIX" apply "$v" >/dev/null 2>&1
+    else
+        mix_set 43 1
+        mix_set 16 0
+        mix_set 17 0
+        mix_set 14 0
+        mix_set 25 1
+        mix_set 27 1
+        mix_set 42 100
+        mix_set 10 "$v"
+    fi
 }
 restore_mixer() {
-    if [ -f "$D/mixer.saved" ]; then
+    [ -f "$D/mixer.saved" ] || return 0
+    if [ -x "$MIX" ]; then
+        "$MIX" restore "$D/mixer.saved" >/dev/null 2>&1
+    else
         while IFS='=' read -r n v; do
             [ -n "$n" ] && [ -n "$v" ] && mix_set "$n" "$v"
         done < "$D/mixer.saved"
-        rm -f "$D/mixer.saved"
-        log "mixer restored"
     fi
+    log "mixer restored"
+}
+
+wake_on() { echo a40_lan_play > /sys/power/wake_lock 2>/dev/null; }
+wake_off() { echo a40_lan_play > /sys/power/wake_unlock 2>/dev/null; }
+
+kill_if() { # pid expected_comm
+    p="$1"; pat="$2"
+    [ -n "$p" ] && [ -d "/proc/$p" ] || return 0
+    read -r _c < "/proc/$p/comm" 2>/dev/null || return 0
+    case "$_c" in *"$pat"*) kill "$p" 2>/dev/null ;; esac
 }
 
 stop_stream() {
-    ap=`readf "$T/aplay.pid" ""`
-    for f in aplay.pid wget.pid; do
-        if [ -f "$T/$f" ]; then
-            p=`readf "$T/$f" ""`
-            [ -n "$p" ] && kill "$p" 2>/dev/null
-            rm -f "$T/$f"
-        fi
-    done
-    $BB pkill -f 'aplay -D hw:0,1' 2>/dev/null
-    $BB pkill -f 'api/pcm' 2>/dev/null
-    # wait until ALSA device is released before next open
-    i=0
-    while [ -n "$ap" ] && pid_alive "$ap" && [ "$i" -lt 15 ]; do
-        $BB usleep 100000
-        i=$((i + 1))
-    done
-    $BB usleep 250000
-    rm -f "$T/stream.fifo" 2>/dev/null
+    rd "$T/aplay.pid" ""; ap="$_rdv"
+    rd "$T/wget.pid" ""; wp="$_rdv"
+    kill_if "$wp" wget
+    : > "$T/aplay.pid"
+    : > "$T/wget.pid"
+    # SIGTERM makes aplay take ~250ms to wind down; SIGKILL frees the PCM device in ~10ms
+    if [ -n "$ap" ] && [ -d "/proc/$ap" ]; then
+        read -r _c < "/proc/$ap/comm" 2>/dev/null
+        case "$_c" in *aplay*) kill -9 "$ap" 2>/dev/null ;; esac
+        i=0
+        while [ -d "/proc/$ap" ] && [ "$i" -lt 20 ]; do
+            $BB usleep 5000
+            i=$((i + 1))
+        done
+    fi
+    if [ -n "$wp" ] && [ -d "/proc/$wp" ]; then kill -9 "$wp" 2>/dev/null; fi
 }
 
 start_stream() { # srv id offset
     stop_stream
-    mkfifo "$T/stream.fifo" 2>/dev/null
+    [ -p "$T/stream.fifo" ] || mkfifo "$T/stream.fifo" 2>/dev/null
     URL="$1/api/pcm?id=$2&start=$3"
     : > "$T/aplay.err"; : > "$T/wget.err"
     $BB setsid "$BBW" wget -q -T 20 -O "$T/stream.fifo" "$URL" </dev/null >/dev/null 2>>"$T/wget.err" &
     echo $! > "$T/wget.pid"
-    $BB setsid "$APLAY" -D hw:0,1 -t raw -f S16_LE -c 2 -r 44100 -q "$T/stream.fifo" </dev/null >/dev/null 2>>"$T/aplay.err" &
+    $BB setsid "$APLAY" -D hw:0,1 -t raw -f S16_LE -c 2 -r 44100 -q -B 200000 -F 40000 -R 40000 "$T/stream.fifo" </dev/null >/dev/null 2>>"$T/aplay.err" &
     echo $! > "$T/aplay.pid"
-    echo "$(date +%s)" > "$D/cur_start"
+    NOW=`date +%s`
+    echo "$NOW" > "$D/cur_start"
     echo "$3" > "$D/cur_offset"
     echo playing > "$D/state"
+    wake_on
     log "start srv=$1 id=$2 offset=$3"
 }
 
-calc_pos() {
-    st=`readf "$D/state" stopped`
-    off=`readf "$D/cur_offset" 0`
-    dur=`readf "$D/cur_dur" 0`
+calc_pos_now() { # $1=now -> sets POS (no subshell)
+    _now="$1"
+    rd "$D/state" stopped; st="$_rdv"
+    rd "$D/cur_offset" 0; off="$_rdv"
+    rd "$D/cur_dur" 0; dur="$_rdv"
     case "$off" in ''|*[!0-9]*) off=0 ;; esac
     if [ "$st" = "playing" ]; then
-        ts=`readf "$D/cur_start" 0`
-        now=`date +%s`
-        case "$ts" in ''|*[!0-9]*) ts=$now ;; esac
-        pos=$((off + now - ts))
+        rd "$D/cur_start" 0; ts="$_rdv"
+        case "$ts" in ''|*[!0-9]*) ts=$_now ;; esac
+        POS=$((off + _now - ts))
     else
-        pos=$off
+        POS=$off
     fi
-    if is_int "$dur" && [ "$dur" -gt 0 ] && [ "$pos" -gt "$dur" ]; then pos=$dur; fi
-    [ "$pos" -lt 0 ] && pos=0
-    echo "$pos"
+    if is_int "$dur" && [ "$dur" -gt 0 ] && [ "$POS" -gt "$dur" ]; then POS=$dur; fi
+    [ "$POS" -lt 0 ] && POS=0
 }
 
 refresh_state() {
-    [ -f "$T/busy" ] && return 0
-    st=`readf "$D/state" stopped`
+    [ -s "$T/busy" ] && return 0
+    rd "$D/state" stopped; st="$_rdv"
     if [ "$st" = "playing" ]; then
-        ap=`readf "$T/aplay.pid" ""`
+        rd "$T/aplay.pid" ""; ap="$_rdv"
         if ! pid_alive "$ap"; then
-            pos=`calc_pos`
+            now=`date +%s`
+            calc_pos_now "$now"; pos=$POS
             echo "$pos" > "$D/cur_offset"
             echo ended > "$D/state"
-            rm -f "$T/aplay.pid" "$T/wget.pid"
-            restore_mixer
-            err=`$BB tail -c 160 "$T/aplay.err" 2>/dev/null | $BB tr '\n' ' '`
-            log "track ended at $pos err=[$err]"
+            : > "$T/aplay.pid"; : > "$T/wget.pid"
+            wake_off
+            ( restore_mixer ) >/dev/null 2>&1 &
+            log "track ended at $pos"
         fi
     fi
 }
 
 status_json() {
     refresh_state
-    st=`readf "$D/state" stopped`
-    srv=`readf "$D/cur_srv" ""`
-    id=`readf "$D/cur_id" ""`
-    title=`readf "$D/cur_title" ""`
-    artist=`readf "$D/cur_artist" ""`
-    dur=`readf "$D/cur_dur" 0`
-    vol=`readf "$D/vol" 14`
-    pos=`calc_pos`
+    rd "$D/state" stopped; st="$_rdv"
+    rd "$D/cur_srv" ""; srv="$_rdv"
+    rd "$D/cur_id" ""; id="$_rdv"
+    rd "$D/cur_title" ""; title="$_rdv"
+    rd "$D/cur_artist" ""; artist="$_rdv"
+    rd "$D/cur_dur" 0; dur="$_rdv"
+    rd "$D/vol" 14; vol="$_rdv"
+    is_int "$vol" || vol=14
+    if [ -n "$NOW" ]; then now="$NOW"; NOW=""; else now=`date +%s`; fi
+    calc_pos_now "$now"; pos=$POS
     sleep_left=0
-    sp=`readf "$D/sleep.pid" ""`
+    rd "$T/sleep.pid" ""; sp="$_rdv"
     if pid_alive "$sp"; then
-        until=`readf "$D/sleep_until" 0`
-        now=`date +%s`
+        rd "$D/sleep_until" 0; until="$_rdv"
+        is_int "$until" || until=0
         [ "$until" -gt "$now" ] && sleep_left=$((until - now))
     fi
     playing=false
     [ "$st" = "playing" ] && playing=true
+    jesc "$srv"; js="$_j"
+    jesc "$title"; jt="$_j"
+    jesc "$artist"; ja="$_j"
     printf '{"ok":true,"state":"%s","playing":%s,"srv":"%s","id":"%s","title":"%s","artist":"%s","dur":%s,"pos":%s,"vol":%s,"sleep_left":%s}\n' \
-        "$st" "$playing" "$(printf '%s' "$srv" | json_esc)" "$id" "$(printf '%s' "$title" | json_esc)" \
-        "$(printf '%s' "$artist" | json_esc)" "${dur:-0}" "$pos" "${vol:-14}" "$sleep_left"
+        "$st" "$playing" "$js" "$id" "$jt" "$ja" "${dur:-0}" "$pos" "${vol:-14}" "$sleep_left"
 }
 
 write_servers_json() {
@@ -174,7 +248,8 @@ write_servers_json() {
         while IFS='	' read -r u n; do
             [ -n "$u" ] || continue
             [ "$first" = "1" ] && first=0 || printf ','
-            printf '{"url":"%s","name":"%s"}' "$(printf '%s' "$u" | json_esc)" "$(printf '%s' "$n" | json_esc)"
+            jesc "$u"; _u="$_j"; jesc "$n"; _n="$_j"
+            printf '{"url":"%s","name":"%s"}' "$_u" "$_n"
         done < "$D/servers.txt"
     fi
     printf ']}\n'
@@ -205,13 +280,14 @@ add_server() { # url name
 jsonh
 case "$ACTION" in
     lan_play)
-        SRV=`get_param srv`; ID=`get_param id`; TITLE=`get_param title`; ARTIST=`get_param artist`; DUR=`get_param dur`
+        load_params
+        gp SRV srv; gp ID id; gp TITLE title; gp ARTIST artist; gp DUR dur
         SRV="${SRV%/}"
         case "$SRV" in http://*|https://*) ;; *) echo '{"ok":false,"error":"bad server url"}'; exit 0 ;; esac
         case "$ID" in ''|*[!a-f0-9]*) echo '{"ok":false,"error":"bad song id"}'; exit 0 ;; esac
         DUR="${DUR%%.*}"
         is_int "$DUR" || DUR=0
-        touch "$T/busy"
+        echo x > "$T/busy"
         save_mixer
         apply_mixer
         printf '%s\n' "$SRV" > "$D/cur_srv"
@@ -220,30 +296,32 @@ case "$ACTION" in
         printf '%s\n' "$ARTIST" > "$D/cur_artist"
         printf '%s\n' "$DUR" > "$D/cur_dur"
         start_stream "$SRV" "$ID" 0
-        rm -f "$T/busy"
+        : > "$T/busy"
         status_json
         ;;
     lan_pause)
         refresh_state
-        touch "$T/busy"
-        st=`readf "$D/state" stopped`
+        echo x > "$T/busy"
+        rd "$D/state" stopped; st="$_rdv"
         if [ "$st" = "playing" ]; then
-            pos=`calc_pos`
+            now=`date +%s`; NOW="$now"
+            calc_pos_now "$now"; pos=$POS
             stop_stream
             echo "$pos" > "$D/cur_offset"
             echo paused > "$D/state"
-            restore_mixer
+            wake_off
             log "paused at $pos"
         fi
-        rm -f "$T/busy"
+        : > "$T/busy"
         status_json
         ;;
     lan_resume)
-        touch "$T/busy"
-        st=`readf "$D/state" stopped`
+        refresh_state
+        echo x > "$T/busy"
+        rd "$D/state" stopped; st="$_rdv"
         if [ "$st" = "paused" ] || [ "$st" = "ended" ]; then
-            srv=`readf "$D/cur_srv" ""`; id=`readf "$D/cur_id" ""`
-            off=`readf "$D/cur_offset" 0`
+            rd "$D/cur_srv" ""; srv="$_rdv"; rd "$D/cur_id" ""; id="$_rdv"
+            rd "$D/cur_offset" 0; off="$_rdv"
             if [ "$st" = "ended" ]; then off=0; fi
             if [ -n "$srv" ] && [ -n "$id" ]; then
                 save_mixer
@@ -251,64 +329,69 @@ case "$ACTION" in
                 start_stream "$srv" "$id" "$off"
             fi
         fi
-        rm -f "$T/busy"
+        : > "$T/busy"
         status_json
         ;;
     lan_stop)
-        touch "$T/busy"
+        echo x > "$T/busy"
         stop_stream
         echo stopped > "$D/state"
         echo 0 > "$D/cur_offset"
-        restore_mixer
+        wake_off
+        ( restore_mixer ) >/dev/null 2>&1 &
         log "stopped"
-        rm -f "$T/busy"
+        : > "$T/busy"
         status_json
         ;;
     lan_seek)
-        POS=`get_param pos`
+        load_params
+        gp POS pos
         is_int "$POS" || POS=0
         [ "$POS" -lt 0 ] && POS=0
         refresh_state
-        touch "$T/busy"
-        st=`readf "$D/state" stopped`
+        echo x > "$T/busy"
+        rd "$D/state" stopped; st="$_rdv"
         if [ "$st" = "playing" ]; then
-            srv=`readf "$D/cur_srv" ""`; id=`readf "$D/cur_id" ""`
+            rd "$D/cur_srv" ""; srv="$_rdv"; rd "$D/cur_id" ""; id="$_rdv"
             echo "$POS" > "$D/cur_offset"
-            save_mixer
-            apply_mixer
             start_stream "$srv" "$id" "$POS"
         elif [ "$st" = "paused" ] || [ "$st" = "ended" ]; then
             echo "$POS" > "$D/cur_offset"
             [ "$st" = "ended" ] && echo paused > "$D/state"
         fi
-        rm -f "$T/busy"
+        : > "$T/busy"
         status_json
         ;;
     lan_status)
         status_json
         ;;
     lan_volume)
-        VAL=`get_param val`
+        load_params
+        gp VAL val
         is_int "$VAL" || VAL=14
         [ "$VAL" -lt 1 ] && VAL=1
         [ "$VAL" -gt 120 ] && VAL=120
         echo "$VAL" > "$D/vol"
-        st=`readf "$D/state" stopped`
-        if [ "$st" = "playing" ]; then apply_mixer; fi
+        rd "$D/state" stopped; st="$_rdv"
+        # paused 时混音器仍保持应用（见 lan_pause），所以音量也要立即生效
+        if [ "$st" = "playing" ] || [ "$st" = "paused" ]; then
+            if [ -x "$MIX" ]; then "$MIX" set 10 "$VAL" >/dev/null 2>&1; else mix_set 10 "$VAL"; fi
+        fi
         status_json
         ;;
     lan_sleep)
-        MIN=`get_param min`
+        load_params
+        gp MIN min
         is_int "$MIN" || MIN=0
-        if [ -f "$D/sleep.pid" ]; then
-            kill "`readf "$D/sleep.pid" 0`" 2>/dev/null
-            rm -f "$D/sleep.pid" "$D/sleep_until"
+        if [ -f "$T/sleep.pid" ]; then
+            rd "$T/sleep.pid" 0; kill "$_rdv" 2>/dev/null
+            : > "$T/sleep.pid"
         fi
         if [ "$MIN" -gt 0 ]; then
             SECS=$((MIN * 60))
             echo $(( $(date +%s) + SECS )) > "$D/sleep_until"
             $BB setsid sh -c "sleep $SECS; /system/etc/cfw_web/a40_lan.sh lan_stop >/dev/null 2>&1" </dev/null >/dev/null 2>&1 &
-            echo $! > "$D/sleep.pid"
+            echo $! > "$T/sleep.pid"
             log "sleep timer set ${MIN}min"
         fi
         status_json
@@ -317,11 +400,14 @@ case "$ACTION" in
         write_servers_json
         ;;
     lan_add_server)
-        URL=`get_param url`; NAME=`get_param name`
+        load_params
+        gp URL url; gp NAME name
         if add_server "$URL" "$NAME"; then write_servers_json; else echo '{"ok":false,"error":"bad url"}'; fi
         ;;
     lan_remove_server)
-        URL=`get_param url`; URL="${URL%/}"
+        load_params
+        gp URL url
+        URL="${URL%/}"
         if [ -f "$D/servers.txt" ]; then
             tmp="$D/servers.txt.tmp.$$"; : > "$tmp"
             while IFS='	' read -r ou on; do
@@ -334,15 +420,23 @@ case "$ACTION" in
         write_servers_json
         ;;
     lan_discover)
-        rm -f "$T/scan.out"; : > "$T/scan.out"
-        i=100
-        while [ "$i" -le 230 ]; do
-            ( "$BBW" nc -z -w 1 "192.168.101.$i" 8765 2>/dev/null && echo "$i" >> "$T/scan.out" ) &
-            i=$((i + 1))
+        $BB rm -f "$T/scan.out"; : > "$T/scan.out"
+        ip=`$BB ifconfig wlan0 2>/dev/null | $BB awk '/inet addr:/{sub(/.*inet addr:/,""); sub(/ .*/,""); print; exit}'`
+        prefix="${ip%.*}"
+        case "$prefix" in ''|*[!0-9.]*) prefix="192.168.101" ;; esac
+        b=1
+        while [ "$b" -le 254 ]; do
+            e=$((b + 63)); [ "$e" -gt 254 ] && e=254
+            i=$b
+            while [ "$i" -le "$e" ]; do
+                ( "$BBW" nc -z -w 1 "$prefix.$i" 8765 2>/dev/null && echo "$i" >> "$T/scan.out" ) &
+                i=$((i + 1))
+            done
+            wait
+            b=$((e + 1))
         done
-        wait
         for last in `$BB sort -n "$T/scan.out"`; do
-            u="http://192.168.101.$last:8765"
+            u="http://$prefix.$last:8765"
             ping=`"$BBW" wget -q -T 2 -O - "$u/api/ping" 2>/dev/null`
             case "$ping" in *a45-bridge*) n=`printf '%s' "$ping" | $BB sed -n 's/.*"name": *"\([^"]*\)".*/\1/p'`; add_server "$u" "${n:-PC}" ;; esac
         done
@@ -350,10 +444,13 @@ case "$ACTION" in
         ;;
     lan_log)
         printf "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
-        tail -n 60 "$D/lan.log" 2>/dev/null
+        $BB tail -n 60 "$D/lan.log" 2>/dev/null
         ;;
     lan_debug)
-        echo "state=`readf "$D/state" none` aplay_pid=`readf "$T/aplay.pid" -` wget_pid=`readf "$T/wget.pid" -`"
+        rd "$D/state" none; _st="$_rdv"
+        rd "$T/aplay.pid" -; _ap="$_rdv"
+        rd "$T/wget.pid" -; _wp="$_rdv"
+        echo "state=$_st aplay_pid=$_ap wget_pid=$_wp"
         ps | $BB grep -E 'aplay|wget' | $BB grep -v grep
         ;;
     *)

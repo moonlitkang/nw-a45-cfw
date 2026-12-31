@@ -145,6 +145,7 @@ case "$ACT" in
         log "ytm_prev"
         ;;
     open_menu|open_panel)
+        # 用户主动组合键开/关面板 -> 同步 ui_mode，避免 ui_guard 与用户意图打架
         if [ -f "$PANEL_PID" ]; then
             PPID2=`$BB cat "$PANEL_PID" 2>/dev/null | $BB tr -d ' \r\n'`
             if [ -n "$PPID2" ] && [ -d "/proc/$PPID2" ]; then
@@ -174,6 +175,7 @@ case "$ACT" in
                             Z|X|"") ;;
                             *) kill -9 "$PPID2" 2>/dev/null; WI=$((WI + 100)) ;;
                         esac
+                        echo native > /data/a40_feat/ui_mode 2>/dev/null
                         log "open_panel: closed running panel pid=$PPID2 waited=${WI}00ms state=$PST2"
                         exit 0
                         ;;
@@ -182,6 +184,7 @@ case "$ACT" in
             fi
         fi
         if [ -x "$MENU" ]; then
+            echo panel > /data/a40_feat/ui_mode 2>/dev/null
             $BB setsid "$MENU" </dev/null >/dev/null 2>&1 &
             log "open_panel: launched walkman panel"
         else

@@ -45,9 +45,20 @@ fi
 echo "$$" > "$GPIDF"
 
 say "guard started pid=$$"
+# start panel UI supervisor (replaces stock UI when /data/a40_feat/ui_mode=panel)
+if [ -f /system/etc/cfw_web/a40_ui_guard.sh ] && [ ! -e /data/a40_feat/DISABLE_PANEL_UI ]; then
+    $BB setsid /xbin/busybox sh /system/etc/cfw_web/a40_ui_guard.sh </dev/null >/dev/null 2>&1 &
+fi
 $BB sleep 5
 
 while true; do
+    # keep the web console (busybox httpd :8080) alive too: if it died, "设备在局域网却显示未连接"
+    if [ ! -e /data/a40_feat/DISABLE_WEB ] && [ "$(uptime_s)" -gt 30 ]; then
+        if ! $BB ps w | $BB grep -v grep | $BB grep -q 'busybox httpd'; then
+            say "httpd not running -> restarting via start_web.sh"
+            [ -x /system/etc/cfw_web/start_web.sh ] && $BB sh /system/etc/cfw_web/start_web.sh >/dev/null 2>&1
+        fi
+    fi
     if [ -e /data/a40_feat/DISABLE_KEYD ]; then
         $BB sleep 60
         continue
