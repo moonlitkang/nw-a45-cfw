@@ -98,7 +98,7 @@ python G:/a45-cfw-repo/panel/panel_selftest.py [--host 192.168.101.x] [--out ./s
 - **sim_poll 自检命令**（写 `/tmp/a40_panel/cmd`，`fs_upload` 到 `/tmp/a40_panel` 名 `cmd`）：`tap x y`、`drag/swipe x1 y1 x2 y2 [ms]`、`setscroll N`（设置页滚动）、`libscroll N`、`ensure_row <id>`（自动滚到某设置行并打印 `rowpos id=.. y=.. h=.. scroll=..`）、`batinfo`、`info`、`wake`（亮屏）、`pwr`、`pwrlong`（切回原生并退出）。
 - **设置项 id**（0..31）：0 VOL,1 GAIN,2 LOWLAT,3 DACDIR,4 LINEOUT,5 CA,6 FM,7 VPT,8 NC,9 ASM,10 NCINDAC,11 NCUG,12 NCAG,13 NCBL,14 NCBR,15 NCHP,16 BPCT,17 BVOLT,18 BSTAT,19 BSRC,20 BEST,21 BL,22 CHGG,23 CHGL,24 CHGDL,25 CPUMF,26 CPUSC,27 PERFT,28 STC,29 KEYC,30 UIAUTO,31 GONATIVE。
 - **当前设备基线（2026-12-31）**：
-  - `a40_panel` 7,930,756B md5 `e2be9439a17fd447897551d00bed3430`（v4 新界面）
+  - `a40_panel` 7,930,756B md5 `dd8d3fbe4e2eccc2ab8d1d288b0d6eb6`（v4 新界面）
   - `api.sh` md5 `2bdd13421892c79bf6eb350a79cc742a`（两处同步；`nc_expert` 支持 GET、`panel_open/toggle` 直接拉起面板不再 toggle、`fw_put --restart panel` 直接拉起、新增 `uiguard` 目标、`panel_close` 写 `ui_mode=native`）
   - `a40_lan.sh` md5 `b17af7965d201232949086a4a6f5e669`（暂停态也即时调音量）
   - `a40_keyd_guard.sh` md5 `c2874a83ee4dc980393fd6ec4ac6ef7a`（+httpd 看门狗 + 启动 ui_guard）
@@ -156,4 +156,4 @@ python G:/a45-cfw-repo/panel/panel_selftest.py [--host 192.168.101.x] [--out ./s
 ## 参考
 
 - `references/device-map.md`：设备完整地图（目录/挂载/端点/`fw_*` 协议与目标表/注入细节/已装文件 md5 基线/构建与源码位置/历史踩坑）。
-- 源码与构建产物：`G:/a45-flash/panel/a40_panel.c`（面板 v4 源码，由 `ui_new/apply_ui.py` 从基线备份 + 片段拼装）、`G:/a45-flash/panel/a40_panel`（当前构建 7,930,756B md5 `e2be9439a17fd447897551d00bed3430`，备份 `a40_panel.v4`）、`G:/a45-flash/panel/deploy/`（keyd 补丁、on_key_action.sh、remote_*.py）、`G:/a45-flash/web_backup_20261229/new/`（web 脚本与 api.sh）、`G:/a45-flash/wifi_cfw_backup/`（WiFi 修复脚本）。
+- 源码与构建产物：`G:/a45-flash/panel/a40_panel.c`（面板 v4 源码，由 `ui_new/apply_ui.py` 从基线备份 + 片段拼装）、`G:/a45-flash/panel/a40_panel`（当前构建 7,930,756B md5 `dd8d3fbe4e2eccc2ab8d1d288b0d6eb6`，备份 `a40_panel.v4`）、`G:/a45-flash/panel/deploy/`（keyd 补丁、on_key_action.sh、remote_*.py）、`G:/a45-flash/web_backup_20261229/new/`（web 脚本与 api.sh）、`G:/a45-flash/wifi_cfw_backup/`（WiFi 修复脚本）。
